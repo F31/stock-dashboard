@@ -1,10 +1,10 @@
 """Macro economic data endpoints."""
 import asyncio
 import logging
-import httpx
 from fastapi import APIRouter, Depends
 from routes.auth import get_current_user
 from models import User
+from services import http_client
 from services.macro_service import (
     get_macro_data, fetch_industrial_profit,
     fetch_nbs_industrial_charts, fetch_industrial_profit_history,
@@ -79,7 +79,9 @@ async def trade_calendar():
 
 
 # ── 主力净流入 TOP 20 ─────────────────────────────────────────────────────
-# 从东方财富 push2 API 获取，trust_env=False 绕过系统代理
+# 主源：东方财富 push2 API（共享客户端，绕过系统代理，带熔断）
+# 备源：同花顺即时资金流向。东财会拒绝部分云主机 IP（TLS 握手后直接断连），
+#       此时主动回退；THS 在非交易时段返回最近交易日快照，因此回退不限交易时段。
 
 _FUND_FLOW_CACHE: dict = {"data": None, "ts": 0.0}
 _FUND_FLOW_TTL  = 300  # 5 min — reduce EM hammering
@@ -261,13 +263,14 @@ async def _do_fund_flow_refresh() -> dict | None:
         items = []
         trading = _is_trading_time()
 
-        # Primary: push2 direct API
+        # Primary: push2 direct API（共享客户端带熔断，被东财拒绝时快速失败）
         try:
-            async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
-                resp = await client.get(_FUND_FLOW_URL, headers=_EM_HEADERS_FF)
-                resp.raise_for_status()
-                raw = resp.json()
-            diff = raw.get("data", {}).get("diff", [])
+            resp = await http_client.get(
+                _FUND_FLOW_URL, headers=_EM_HEADERS_FF,
+                timeout=12, retries=0, direct=True,
+            )
+            raw = resp.json()
+            diff = (raw.get("data") or {}).get("diff") or []
             for r in diff:
                 code = str(r.get("f12", "")).zfill(6)
                 net   = r.get("f62")
@@ -282,14 +285,14 @@ async def _do_fund_flow_refresh() -> dict | None:
                 })
         except Exception as e:
             (logger.warning if trading else logger.debug)(
-                "Fund flow push2 failed: %s — trying AKShare fallback", e)
+                "Fund flow push2 failed: %s — trying THS fallback", e)
 
-        # Fallback: THS 即时资金流向，多线程并行抓取（~3s，原串行约 20s）
-        # 非交易时段跳过：即时资金流向在非交易日无数据
-        if not items and trading:
+        # Fallback: THS 即时资金流向，多线程并行抓取（~10s）
+        # 不限交易时段：非交易时段 THS 返回最近交易日快照，避免周末/盘后重启后面板空白
+        if not items:
             try:
                 items = await asyncio.wait_for(
-                    asyncio.to_thread(_fetch_fund_flow_ths_fast), timeout=30
+                    asyncio.to_thread(_fetch_fund_flow_ths_fast), timeout=45
                 )
             except Exception as e:
                 logger.warning("Fund flow THS fast fetch failed: %s", e)
@@ -304,16 +307,14 @@ async def _do_fund_flow_refresh() -> dict | None:
 
 
 async def _prefetch_fund_flow():
-    """服务启动后台预热：交易时段提前拉取资金流向，首次用户请求直接命中缓存。"""
+    """服务启动后台预热：提前拉取资金流向（含非交易时段的最近交易日快照），首次用户请求直接命中缓存。"""
     await asyncio.sleep(300)  # delay 5 min to avoid startup memory spike
-    if not _is_trading_time():
-        return
     logger.info("Fund flow prefetch started (background)")
     result = await _do_fund_flow_refresh()
     if result:
         logger.info("Fund flow prefetch done: %d items cached", len(result.get("items", [])))
     else:
-        logger.debug("Fund flow prefetch: no data (non-trading or both sources failed)")
+        logger.debug("Fund flow prefetch: no data (both sources failed)")
 
 
 @router.get("/macro/fund-flow/top20")

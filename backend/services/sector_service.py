@@ -204,7 +204,7 @@ _CLIST_PAGE_SIZE = 100
 _CLIST_MAX_PAGES = 20  # safety cap (~2000 boards max)
 
 
-async def _fetch_clist_boards(fs: str) -> Dict[str, Dict]:
+async def _fetch_clist_boards(fs: str, board_type: str = "concept") -> Dict[str, Dict]:
     """Fetch one board universe (paginated) via push2 clist/get.
 
     Goes through ``http_client`` so requests are rate-limited, retried with
@@ -239,6 +239,7 @@ async def _fetch_clist_boards(fs: str) -> Dict[str, Dict]:
                         "name": entry.get("f14", ""),
                         "change_pct": _float(entry.get("f3")),
                         "fund_flow": _float(entry.get("f62")),  # already in 元 ("-" → None)
+                        "type": board_type,
                     }
             # Stop when we've collected the whole universe or hit a short page.
             total = data.get("total") or 0
@@ -306,6 +307,7 @@ async def _fetch_boards_via_ths() -> Dict[str, Dict]:
             "change_pct": _num(row.get("涨跌幅")),
             "fund_flow": flow * 1e8 if flow is not None else None,  # 亿元 → 元
             "source": "ths",
+            "type": "industry",
         }
     logger.info(f"THS fallback: mapped {len(out)}/{len(df)} industry boards to BK codes")
     return out
@@ -336,7 +338,7 @@ async def _fetch_all_bk_changes() -> Dict[str, Dict]:
             result.update(concept_bg)
         for fs in _CLIST_BOARD_FS:
             try:
-                result.update(await _fetch_clist_boards(fs))
+                result.update(await _fetch_clist_boards(fs, "industry"))
             except Exception as e:
                 logger.warning(f"clist boards fetch failed for fs={fs!r}: {e}")
 
@@ -344,6 +346,13 @@ async def _fetch_all_bk_changes() -> Dict[str, Dict]:
             logger.info(f"bk_changes: loaded {len(result)} boards from clist/get")
             _last_good_changes.clear()
             _last_good_changes.update(result)
+            # 把 clist 覆盖的板块名称补充进 board_map 缓存：新建概念板块可能尚未
+            # 进入 sidemenu_new.json，补充后 search/lookup/heatmap 也能解析名称与类型。
+            board_map = _get_cached("board_map:sidemenu")
+            if board_map is not None:
+                for code, info in result.items():
+                    if code not in board_map and info.get("name"):
+                        board_map[code] = {"name": info["name"], "type": info.get("type", "concept")}
             _set_cache(cache_key, result, CACHE_TTL_CHANGES)
             return result
 
@@ -389,7 +398,7 @@ async def _concept_board_bg_loop() -> None:
     import random
     while True:
         try:
-            result = await _fetch_clist_boards("m:90 t:3")
+            result = await _fetch_clist_boards("m:90 t:3", "concept")
             if result:
                 _set_cache(_CONCEPT_BG_CACHE_KEY, result, _CONCEPT_BG_TTL)
                 logger.info("concept bg: cached %d boards", len(result))

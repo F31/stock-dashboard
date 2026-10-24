@@ -1,6 +1,7 @@
 """Stock data service — direct Sina individual stock API (fast, no akshare bottleneck).
    Also uses akshare for search and chart data.
 """
+import os
 import re
 import time
 import asyncio
@@ -61,8 +62,19 @@ def _set_cache(key: str, val, ttl: int = None):
 
 # ── Sina symbol helpers ──
 
+def _is_bse_code(code: str) -> bool:
+    """北交所（BSE）代码段：43xxxx / 83xxxx / 87xxxx / 92xxxx。
+
+    腾讯 gtimg 不覆盖北交所；新浪 hq 对云主机 IP 常被 403。
+    北交所行情统一走东财 ulist/kline 兜底（见 _fetch_em_bse_quotes）。
+    """
+    return code.startswith(("43", "83", "87", "92"))
+
+
 def _sina_symbol(code: str, market: str) -> str:
     if market == "A":
+        if _is_bse_code(code):
+            return f"bj{code}"
         prefix = "sh" if code.startswith(("6", "5", "9")) else "sz"
         return f"{prefix}{code}"
     elif market == "HK":
@@ -110,20 +122,45 @@ _TENCENT_HEADERS = {
 }
 
 
+# Sina hq.sinajs.cn 对部分云主机 IP 返回 403，且响应前会挂起约 5s。
+# 命中一次后暂停使用 Sina（直接走腾讯备源），避免每次刷新为多个市场白等重试。
+_SINA_BLOCK_SECONDS = int(os.getenv("SINA_BLOCK_SECONDS", "600"))
+_SINA_TIMEOUT = float(os.getenv("SINA_TIMEOUT", "3"))
+_sina_blocked_until = 0.0
+_sina_block_logged = False
+
+
 async def _fetch_sina_quotes(symbols: List[str]) -> Dict[str, str]:
     """Fetch raw Sina quote strings for a batch of symbols.
 
     Returns dict mapping symbol -> raw CSV line.
     """
+    global _sina_blocked_until, _sina_block_logged
     if not symbols:
+        return {}
+    if time.time() < _sina_blocked_until:
         return {}
 
     url = f"http://hq.sinajs.cn/list={','.join(symbols)}"
     try:
-        resp = await http_client.get(url, headers=_SINA_HEADERS)
+        resp = await http_client.get(
+            url, headers=_SINA_HEADERS, timeout=_SINA_TIMEOUT, retries=0,
+        )
     except Exception as e:
-        logger.warning(f"Sina quote HTTP error: {e}")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if status in (401, 403) or isinstance(e, httpx.TimeoutException):
+            _sina_blocked_until = time.time() + _SINA_BLOCK_SECONDS
+            if not _sina_block_logged:
+                _sina_block_logged = True
+                logger.warning(
+                    "Sina quotes unavailable (%s) from this host — skipping Sina for %ds, "
+                    "using Tencent fallback", status or type(e).__name__, _SINA_BLOCK_SECONDS)
+        else:
+            logger.warning("Sina quote HTTP error: %s: %s", type(e).__name__, e)
         return {}
+
+    _sina_blocked_until = 0.0
+    _sina_block_logged = False
 
     result = {}
     for line in resp.text.strip().split("\n"):
@@ -148,7 +185,7 @@ async def _fetch_tencent_quotes(symbols: List[str]) -> Dict[str, dict]:
       [1]=name, [3]=price, [4]=prev_close, [5]=open, [6]=volume(手),
       [31]=change, [32]=change_pct, [33]=high, [34]=low,
       [37]=amount(万元), [38]=turnover_rate(%),
-      [39]=PE(动态), [44]=market_cap(亿元), [45]=float_market_cap(亿元)
+      [39]=PE(动态), [44]=float_market_cap(亿元), [45]=market_cap(亿元)
     """
     if not symbols:
         return {}
@@ -207,10 +244,11 @@ async def _fetch_tencent_quotes(symbols: List[str]) -> Dict[str, dict]:
             pe_ttm = fp(39)  # 动态PE (annualised from latest quarter) — 保留备用
 
             # market_cap / float_market_cap: Tencent fields [44]/[45] in 亿元 → 元
-            mc_raw = fp(44)
-            market_cap = mc_raw * 1e8 if mc_raw is not None else None
-            fmc_raw = fp(45)
+            # 注意：[44]=流通市值，[45]=总市值（经 300697/920001 与东财 f20/f21 对比确认）
+            fmc_raw = fp(44)
             float_market_cap = fmc_raw * 1e8 if fmc_raw is not None else None
+            mc_raw = fp(45)
+            market_cap = mc_raw * 1e8 if mc_raw is not None else None
 
             change, change_pct = None, None
             if price is not None and prev_close is not None and prev_close != 0:
@@ -242,6 +280,135 @@ async def _fetch_tencent_quotes(symbols: List[str]) -> Dict[str, dict]:
         except Exception:
             continue
     return result
+
+
+# ── 北交所（BSE）EastMoney 行情兜底 ──
+
+_EM_QUOTE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://quote.eastmoney.com/",
+}
+_EM_ULIST_HOSTS = (
+    "https://push2delay.eastmoney.com",
+    "https://push2.eastmoney.com",
+)
+
+
+def _ef(v) -> Optional[float]:
+    """EastMoney numeric field: "-" / None → None."""
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (ValueError, TypeError):
+        return None
+
+
+async def _fetch_em_bse_quotes(codes: List[str]) -> Dict[str, dict]:
+    """Batch quotes for 北交所 stocks via EastMoney ulist API (fltt=2 → 原始浮点值).
+
+    字段: f2 price, f3 change_pct, f5 volume(手), f6 amount(元), f8 换手率,
+    f9 PE动态, f15 high, f16 low, f17 open, f18 prev_close,
+    f20 总市值(元), f21 流通市值(元)。
+    Returns dict keyed by 6-digit code, values match the Tencent quote shape.
+    """
+    if not codes:
+        return {}
+    params = {
+        "secids": ",".join(f"0.{c}" for c in codes),
+        "fltt": "2", "invt": "2", "np": "1",
+        "fields": "f2,f3,f5,f6,f8,f9,f12,f14,f15,f16,f17,f18,f20,f21",
+    }
+    diff: List[dict] = []
+    for host in _EM_ULIST_HOSTS:
+        try:
+            resp = await http_client.get(
+                f"{host}/api/qt/ulist.np/get",
+                params=params, headers=_EM_QUOTE_HEADERS, timeout=8,
+            )
+            diff = (resp.json().get("data") or {}).get("diff") or []
+            if diff:
+                break
+        except Exception as e:
+            logger.debug("EM ulist %s failed: %s: %s", host, type(e).__name__, e)
+    if not diff:
+        return {}
+
+    result: Dict[str, dict] = {}
+    for item in diff:
+        code = str(item.get("f12") or "")
+        name = str(item.get("f14") or "")
+        # 老 43/83/87 代码已切换至 920 新段后，东财名下带"已切换"且无行情 —— 跳过
+        if not code or not name or "已切换" in name:
+            continue
+        price = _ef(item.get("f2"))
+        prev_close = _ef(item.get("f18"))
+        if price is None:
+            price = prev_close  # 停牌时以昨收充当前价（与 Sina 解析一致）
+        change = change_pct = None
+        if price is not None and prev_close:
+            change = round(price - prev_close, 4)
+            change_pct = round(change / prev_close * 100, 2)
+        if change_pct is None:
+            change_pct = _ef(item.get("f3"))
+        high = _ef(item.get("f15"))
+        low = _ef(item.get("f16"))
+        amplitude = None
+        if high is not None and low is not None and prev_close:
+            amplitude = round((high - low) / prev_close * 100, 2)
+        pe = _ef(item.get("f9"))
+        if pe is not None and pe < 0:
+            pe = None  # 亏损股不显示 PE（与板块 top5 展示策略一致）
+        result[code] = {
+            "stock_name": name,
+            "price": price,
+            "change": change,
+            "change_pct": change_pct,
+            "prev_close": prev_close,
+            "open": _ef(item.get("f17")),
+            "high": high,
+            "low": low,
+            "volume": _ef(item.get("f5")),          # 手（与腾讯口径一致）
+            "amount": _ef(item.get("f6")),          # 元
+            "turnover_rate": _ef(item.get("f8")),
+            "pe": pe,
+            "pe_ttm": None,
+            "market_cap": _ef(item.get("f20")),     # 元
+            "float_market_cap": _ef(item.get("f21")),  # 元
+            "amplitude": amplitude,
+        }
+    return result
+
+
+async def _fetch_em_kline_closes(code: str, limit: int) -> List[float]:
+    """Daily closes for a BSE stock from EastMoney kline API (Sina/Tencent 不覆盖北交所)."""
+    try:
+        resp = await http_client.get(
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+            params={
+                "secid": f"0.{code}", "klt": "101", "fqt": "1",
+                "lmt": str(limit), "end": "20500101",
+                "fields1": "f1,f2,f3", "fields2": "f51,f53",
+            },
+            headers=_EM_QUOTE_HEADERS, timeout=8,
+        )
+        klines = (resp.json().get("data") or {}).get("klines") or []
+        closes = []
+        for line in klines:
+            parts = line.split(",")
+            if len(parts) >= 2:
+                try:
+                    closes.append(float(parts[1]))
+                except ValueError:
+                    pass
+        return closes
+    except Exception as e:
+        logger.debug("EM kline error for %s: %s", code, e)
+        return []
 
 
 # ── Parsers ──
@@ -702,8 +869,19 @@ async def _enrich_with_finance(entries: List[dict]):
 
     HK stocks: fully floated, so float_market_cap falls back to market_cap if not available.
     """
-    valid_entries = [e for e in entries if e.get("stock_name") and (e.get("pe") is None or e.get("market_cap") is None)]
+    # 北交所条目已由东财 ulist 提供 pe/市值/换手，无需再走腾讯与 Market_Center
+    def _needs_finance(e: dict) -> bool:
+        if not e.get("stock_name"):
+            return False
+        if e.get("pe") is not None and e.get("market_cap") is not None:
+            return False
+        if e.get("market") == "A" and _is_bse_code(e.get("code", "")):
+            return False
+        return True
+
+    valid_entries = [e for e in entries if _needs_finance(e)]
     if not valid_entries:
+        _float_market_cap_fallback(entries)
         return
 
     # Group by market
@@ -727,7 +905,7 @@ async def _enrich_with_finance(entries: List[dict]):
                     e[field] = td[field]
 
     # Re-check which still need data
-    valid_entries = [e for e in entries if e.get("stock_name") and (e.get("pe") is None or e.get("market_cap") is None)]
+    valid_entries = [e for e in entries if _needs_finance(e)]
     if not valid_entries:
         _float_market_cap_fallback(entries)
         return
@@ -1036,6 +1214,32 @@ async def fetch_stock_realtime(stock_code: str, market: str) -> dict:
         return cached
 
     symbol = _sina_symbol(stock_code, market)
+
+    # 北交所：腾讯 gtimg 用 bj 前缀可覆盖（云主机可用），东财 ulist 兜底
+    if market == "A" and _is_bse_code(stock_code):
+        tencent_quotes = await _fetch_tencent_quotes([symbol])
+        tq = tencent_quotes.get(symbol)
+        if tq and tq.get("stock_name"):
+            result = dict(tq)
+            result["code"] = stock_code
+            result["market"] = market
+            _set_cache(cache_key, result)
+            logger.info(f"Tencent BSE OK: {stock_code} = {result.get('price')}")
+            return result
+        em = await _fetch_em_bse_quotes([stock_code])
+        em_entry = em.get(stock_code)
+        if em_entry and em_entry.get("stock_name"):
+            result = dict(em_entry)
+            result["code"] = stock_code
+            result["market"] = market
+            _set_cache(cache_key, result)
+            logger.info(f"EM BSE OK: {stock_code} = {result.get('price')}")
+            return result
+        stale = _get_stale(cache_key)
+        if stale:
+            return stale
+        raise ValueError(f"BSE stock {stock_code} not found via Tencent or EastMoney")
+
     quotes = await _fetch_sina_quotes([symbol])
     csv = quotes.get(symbol)
 
@@ -1089,6 +1293,42 @@ async def fetch_stocks_batch(stocks: List[Dict[str, str]]) -> List[dict]:
 
     new_entries: List[dict] = []
     for market, codes in uncached.items():
+        # 北交所单独处理：腾讯 gtimg 用 bj 前缀可覆盖，东财 ulist 兜底
+        if market == "A":
+            bse_codes = [c for c in codes if _is_bse_code(c)]
+            codes = [c for c in codes if not _is_bse_code(c)]
+            if bse_codes:
+                tq = await _fetch_tencent_quotes([f"bj{c}" for c in bse_codes])
+                remaining = []
+                for code in bse_codes:
+                    td = tq.get(f"bj{code}")
+                    if td and td.get("stock_name"):
+                        entry = dict(td)
+                        entry["code"] = code
+                        entry["market"] = market
+                        new_entries.append(entry)
+                    else:
+                        remaining.append(code)
+                if remaining:
+                    em_quotes = await _fetch_em_bse_quotes(remaining)
+                    for code in remaining:
+                        em = em_quotes.get(code)
+                        if em and em.get("stock_name"):
+                            entry = dict(em)
+                            entry["code"] = code
+                            entry["market"] = market
+                            new_entries.append(entry)
+                            continue
+                        stale = _get_stale(f"realtime:{market}:{code}")
+                        if stale:
+                            stale_entry = dict(stale)
+                            stale_entry["stale"] = True
+                            results.append(stale_entry)
+                        else:
+                            results.append({"code": code, "market": market, "error": "not found"})
+            if not codes:
+                continue
+
         symbols = [_sina_symbol(c, market) for c in codes]
         quotes = await _fetch_sina_quotes(symbols)
 
@@ -1232,6 +1472,12 @@ async def fetch_chart_data(stock_code: str, market: str) -> list:
                 return chart
     except Exception as e:
         logger.debug(f"chart data error for {stock_code} ({market}): {e}")
+    # 北交所兜底：东财日 K（新浪 K线 对 bj 代码在部分环境不可用）
+    if market == "A" and _is_bse_code(stock_code):
+        closes = await _fetch_em_kline_closes(stock_code, 30)
+        if len(closes) >= 2:
+            _set_cache(cache_key, closes, CACHE_TTL_CHART)
+            return closes
     return []
 
 
@@ -1267,6 +1513,13 @@ async def compute_ytd_change(stock_code: str, market: str) -> Optional[float]:
                     return round(pct, 2)
     except Exception as e:
         logger.debug(f"ytd error for {stock_code}: {e}")
+    # 北交所兜底：东财日 K
+    if market == "A" and _is_bse_code(stock_code):
+        closes = await _fetch_em_kline_closes(stock_code, 200)
+        if len(closes) >= 10 and closes[0] > 0:
+            pct = round((closes[-1] - closes[0]) / closes[0] * 100, 2)
+            _set_cache(cache_key, pct, CACHE_TTL_CHART)
+            return pct
     return None
 
 

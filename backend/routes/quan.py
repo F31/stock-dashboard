@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import time
@@ -19,6 +20,11 @@ from models import User
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["quan"])
+
+# 强制 urllib3 使用 IPv4，避免默认 IPv6 尝试超时（~15s 回退）
+# 国内 API（腾讯/东财/新浪）不支持 IPv6 时，每次请求浪费 15s
+import urllib3.util.connection as _urllib3_cn
+_urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
 
 # Load stock_quan base config for pipeline paths (graceful fallback if missing)
 try:
@@ -38,6 +44,7 @@ _price_fetch_lock = _threading.Lock()   # prevents thundering herd on cold cache
 _PRICE_TTL_TRADING = 120   # seconds — during market hours (9:00–15:30 weekdays)
 _BATCH_SIZE  = 100
 _TQ_HEADERS  = {"Referer": "https://gu.qq.com", "User-Agent": "Mozilla/5.0"}
+_EM_HEADERS  = {"Referer": "https://quote.eastmoney.com/", "User-Agent": "Mozilla/5.0"}
 
 # Per-code detail cache for _fetch_tencent_detail (price/PE/PB/mktcap)
 _detail_cache: dict[str, dict] = {}
@@ -91,9 +98,14 @@ def _fetch_tencent(codes: list[str]) -> dict[str, dict]:
     change_pct computed from those two to avoid field-index guessing.
     """
     result: dict[str, dict] = {}
+    # 北交所（920xxx/83xxx/87xxx/43xxx）用 bj 前缀，腾讯 gtimg 可覆盖
+    def _sym(c: str) -> str:
+        if c.startswith(("92", "83", "87", "43")):
+            return "bj" + c
+        return ("sh" if c.startswith("6") else "sz") + c
     for i in range(0, len(codes), _BATCH_SIZE):
         batch = codes[i : i + _BATCH_SIZE]
-        syms  = ",".join(("sh" if c.startswith("6") else "sz") + c for c in batch)
+        syms  = ",".join(_sym(c) for c in batch)
         try:
             r = requests.get(
                 f"https://qt.gtimg.cn/q={syms}",
@@ -143,6 +155,15 @@ def _batch_prices(codes: list[str]) -> dict[str, dict]:
                 ts = time.time()
                 for code, data in fresh.items():
                     _price_cache[code] = {**data, "ts": ts}
+                # 腾讯 bj 前缀已覆盖北交所；东财兜底仅用于腾讯缺失的老代码（已切换等）
+                bse_codes = [c for c in stale if c.startswith(("92", "83", "87", "43"))
+                             and c not in _price_cache]
+                for code in bse_codes:
+                    em_data = _fetch_em_spot_price(code)
+                    if em_data.get("price"):
+                        _price_cache[code] = {**em_data, "ts": ts}
+                # 北交所名称补全：从 quan_stock_info 填充 watchlist 缺失名称
+                _fill_missing_names(bse_codes)
                 for code in stale:
                     if code not in _price_cache:
                         _price_cache[code] = {"price": None, "change_pct": None, "ts": ts}
@@ -152,6 +173,27 @@ def _batch_prices(codes: list[str]) -> dict[str, dict]:
                 )
 
     return {c: _price_cache[c] for c in codes if c in _price_cache}
+
+
+def _fill_missing_names(codes: list[str]) -> None:
+    """从 quan_stock_info 补全 watchlist 中名称为空的股票（如北交所）。"""
+    if not codes:
+        return
+    try:
+        with _get_conn() as conn:
+            ph = ",".join("?" * len(codes))
+            conn.execute(
+                f"""UPDATE watchlist SET stock_name = (
+                    SELECT stock_name FROM quan_stock_info
+                    WHERE quan_stock_info.stock_code = watchlist.stock_code
+                      AND quan_stock_info.stock_name IS NOT NULL
+                      AND quan_stock_info.stock_name != ''
+                ) WHERE stock_code IN ({ph}) AND (stock_name IS NULL OR stock_name = '')""",
+                codes,
+            )
+            conn.commit()
+    except Exception:
+        pass
 
 
 # ── Technical levels cache ────────────────────────────────────────────────
@@ -270,7 +312,7 @@ def _fetch_tx_klines(code: str) -> "pd.DataFrame | None":
     import pandas as pd
     from datetime import date as _date
 
-    prefix = "sh" if code.startswith("6") else "sz"
+    prefix = "sh" if code.startswith("6") and not code.startswith(("92", "83", "87", "43")) else "sz"
     sym    = f"{prefix}{code}"
     start  = f"{_date.today().year - 3}-01-01"
     end    = _date.today().strftime("%Y-%m-%d")
@@ -438,6 +480,8 @@ def _run_qlib_levels(code: str) -> dict | None:
     import os
     if not os.path.exists(_QLIB_PYTHON):
         return None
+    if code.startswith(("92", "83", "87", "43")):
+        return None   # qlib 不覆盖北交所
     prefix = "SH" if code.startswith("6") else "SZ"
     script = _QLIB_SCRIPT_TPL.replace("INSTRUMENT_CODE", prefix + code)
     try:
@@ -466,7 +510,7 @@ def _fetch_em_spot_price(code: str) -> dict:
         r = requests.get(
             "https://push2.eastmoney.com/api/qt/stock/get",
             params={"secid": secid, "fields": "f43,f170,f116,f9,f23"},
-            headers=_EM_KLINE_HEADERS,
+            headers=_EM_HEADERS,
             timeout=8,
             proxies={"http": None, "https": None},
         )
@@ -492,20 +536,15 @@ def _fetch_tencent_detail(code: str) -> dict:
     """Fetch extended real-time quote: price, PE, PB, market cap.
 
     Result is cached; off-hours entries never expire (prices frozen at close).
-    Falls back to EastMoney for BSE stocks (920xxx) not covered by Tencent.
+    北交所用腾讯 bj 前缀；腾讯失败时回退东财。
     """
     cached = _detail_cache.get(code)
     if cached and not _is_stale(cached["ts"], _PRICE_TTL_TRADING):
         return cached["data"]
 
-    # BSE stocks (920xxx, 830xxx, etc.) are not covered by Tencent's gtimg API
-    if code.startswith("92") or code.startswith("83") or code.startswith("87"):
-        data = _fetch_em_spot_price(code)
-        if data.get("price"):
-            _detail_cache[code] = {"data": data, "ts": time.time()}
-        return data
-
-    prefix = "sh" if code.startswith("6") else "sz"
+    # 北交所（920xxx/83xxx 等）走腾讯 bj 前缀；失败再走东财兜底
+    is_bse = code.startswith(("92", "83", "87", "43"))
+    prefix = "bj" if is_bse else ("sh" if code.startswith("6") else "sz")
     try:
         r = requests.get(
             f"https://qt.gtimg.cn/q={prefix}{code}",
@@ -514,20 +553,26 @@ def _fetch_tencent_detail(code: str) -> dict:
         )
         r.encoding = "gbk"
         parts = r.text.strip().split("~")
-        if len(parts) < 50:
-            return cached["data"] if cached else {}
+        if len(parts) < 50 or not parts[3]:
+            raise ValueError("empty quote")
         price      = float(parts[3])  if parts[3]  else None
         prev_close = float(parts[4])  if parts[4]  else None
         pe         = float(parts[39]) if parts[39] else None
         pb         = float(parts[46]) if parts[46] else None
-        mktcap     = float(parts[45]) if parts[45] else None   # 亿元
+        mktcap     = float(parts[45]) if parts[45] else None   # 亿元（总市值）
         chg = round((price - prev_close) / prev_close * 100, 2) if price and prev_close else None
         data = {"price": price, "change_pct": chg, "pe": pe, "pb": pb, "mktcap": mktcap}
         _detail_cache[code] = {"data": data, "ts": time.time()}
         return data
     except Exception as e:
         logger.warning("Tencent detail error for %s: %s", code, e)
-        return cached["data"] if cached else {}
+
+    if is_bse:
+        data = _fetch_em_spot_price(code)
+        if data.get("price"):
+            _detail_cache[code] = {"data": data, "ts": time.time()}
+            return data
+    return cached["data"] if cached else {}
 
 
 def _get_sector_valuation(stock_code: str, pe: float | None, pb: float | None) -> dict:
