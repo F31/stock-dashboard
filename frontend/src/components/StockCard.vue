@@ -25,13 +25,16 @@
       </div>
       <div class="card-hdr-r">
         <span v-if="isSector" class="badge badge-sector">板块</span>
-        <span v-if="!isSector && quanScore" :class="['sig-badge', quanBadgeCls]">
+        <!-- 有 HMM 融合评价时以单一 verdict 为准（已内含因子质量），不再并排显示两个矛盾徽章 -->
+        <span v-if="!isSector && hmmSignal" :class="['hmm-badge', hmmBadgeCls]"
+              :title="(hmmSignal.fused_verdict?.conflict ? '⚠ 维度背离：' : '') + (hmmSignal.fused_verdict?.factor_label ? '质量=' + hmmSignal.fused_verdict.factor_label + '，' : '') + (hmmSignal.reason || 'HMM买卖点信号')">
+          {{ hmmBadgeLabel }}<em v-if="hmmSignal.fused_verdict?.factor_pct != null">({{ Math.round(hmmSignal.fused_verdict.factor_pct) }})</em>
+          <em v-else-if="hmmSignal.fused_verdict?.factor_label">({{ hmmSignal.fused_verdict.factor_label }})</em>
+          <em v-else-if="hmmSignal.confidence">({{ hmmSignal.confidence }})</em>
+        </span>
+        <span v-else-if="!isSector && quanScore" :class="['sig-badge', quanBadgeCls]">
           {{ quanScore.label }}
           <em>({{ Math.round(quanScore.percentile_score) }})</em>
-        </span>
-        <span v-if="!isSector && hmmSignal" :class="['hmm-badge', hmmBadgeCls]"
-              :title="hmmSignal.reason || 'HMM买卖点信号'">
-          {{ hmmBadgeLabel }}<em v-if="hmmSignal.confidence">({{ hmmSignal.confidence }})</em>
         </span>
         <button class="del-btn" @click="$emit('remove')" title="删除">×</button>
       </div>
@@ -186,14 +189,25 @@ const quanBadgeClass = computed(() => {
   return 'qb-avoid'
 })
 
-// ── HMM 买卖点徽章 ──
+// ── HMM 统一融合评价徽章（factor 质量 × HMM 时机，单一 verdict）────
 const hmmBadgeLabel = computed(() => {
+  const fv = props.hmmSignal?.fused_verdict
+  if (fv?.verdict) return fv.verdict
   const s = props.hmmSignal?.signal
-  if (s === 'buy') return '🔴 买'
-  if (s === 'sell') return '🟢 卖'
-  return '⚪ 持'
+  if (s === 'buy') return '买'
+  if (s === 'sell') return '卖'
+  return '持'
 })
 const hmmBadgeCls = computed(() => {
+  const fv = props.hmmSignal?.fused_verdict
+  if (fv?.level) {
+    const lv = fv.level
+    if (lv === 'strong_buy' || lv === 'buy') return 'hmm-buy'
+    if (lv === 'sell') return 'hmm-sell'
+    if (lv === 'watch' || lv === 'wait') return 'hmm-watch'
+    if (lv === 'hold_strong') return 'hmm-watch'
+    return 'hmm-hold'
+  }
   const s = props.hmmSignal?.signal
   if (s === 'buy') return 'hmm-buy'
   if (s === 'sell') return 'hmm-sell'
@@ -416,6 +430,7 @@ function fmtCapex(v) {
 .hmm-buy  { background: #fee2e2; color: #dc2626; }
 .hmm-sell { background: #dcfce7; color: #15803d; }
 .hmm-hold { background: #f3f4f6; color: #6b7280; }
+.hmm-watch { background: #fef3c7; color: #b45309; }
 
 /* Financial fundamentals row */
 .fin-row { background: #f9fafb; }

@@ -89,7 +89,7 @@ def _tencent_symbol(code: str, market: str) -> str:
         return f"hk{code.lower()}"
     if market == "US":
         return f"us{code}"
-    return ("sh" if code.startswith(("6", "5", "9")) else "sz") + code
+    return ("sh" if code.startswith(("6", "5")) else "sz") + code
 
 
 def _em_secid(code: str, market: str) -> str:
@@ -401,6 +401,142 @@ def _upsert(row: dict) -> None:
 
 hmm_time_formatters = {}
 
+# ── 统一信号融合（factor 质量 × HMM 时机）────────────────────────────────────
+# 修复「回避」与「建议买入」并存的矛盾：
+#   factor percentile = 跨样本相对质量（≥75推荐 / ≥50中性 / <50回避）
+#   HMM signal = 个股自身时序时机（buy/sell/hold）
+# 二者维度不同，不再各自独立展示为"操作建议"，统一为一个融合评价 verdict。
+
+
+def _fetch_factor_score(code: str) -> Optional[dict]:
+    """读取最新 factor 评分（用于质量维度融合）。"""
+    try:
+        with _get_conn() as conn:
+            row = conn.execute(
+                """SELECT trade_date, percentile_score, raw_score, label
+                   FROM quan_daily_scores
+                   WHERE stock_code=? AND model_name='factor'
+                   ORDER BY trade_date DESC LIMIT 1""",
+                (code,),
+            ).fetchone()
+        if not row:
+            return None
+        # 因子评分可能是旧交易日数据（因子模型训练频率低于日度），标记时效性
+        import datetime as _dt
+        stale_days = None
+        try:
+            stale_days = (_dt.date.today()
+                          - _dt.date.fromisoformat(row["trade_date"])).days
+        except Exception:
+            stale_days = None
+        return {"trade_date": row["trade_date"],
+                "percentile_score": round(float(row["percentile_score"] or 0), 1),
+                "raw_score": round(float(row["raw_score"] or 0), 4),
+                "label": row["label"] or "—",
+                "stale_days": stale_days}
+    except Exception:
+        return None
+
+
+def _factor_quality(percentile: float | None) -> str:
+    """质量档位：strong(≥75) / neutral(50-75) / weak(<50)。"""
+    if percentile is None:
+        return "unknown"
+    if percentile >= 75:
+        return "strong"
+    if percentile >= 50:
+        return "neutral"
+    return "weak"
+
+
+def _fuse_verdict(hmm_signal: str, hmm_conf: int | None,
+                  factor: Optional[dict]) -> dict:
+    """统一策略：HMM 定时机方向，factor 定质量，输出唯一融合评价。
+
+    规则（决策矩阵）：
+      1) HMM=sell → 卖出（时机一票否决，即使质量高）
+      2) HMM=buy  → 强烈买入(质量≥75) / 买入(50-75) / 观察(<50，质量不足不追高)
+      3) HMM=hold → 持有(质量≥75) / 持有观望(50-75) / 观望(<50)
+      因子数据过旧（>30 天）时质量视为 unknown，不误导判断。
+    返回 { verdict, level, conflict, factor_pct, factor_label, factor_date }
+    """
+    pct = factor.get("percentile_score") if factor else None
+    # 因子评分过旧 → 质量未知（避免用旧排名误导融合）
+    stale = factor.get("stale_days") if factor else None
+    if stale is not None and stale > 30:
+        pct = None
+    quality = _factor_quality(pct)
+    label = factor.get("label") if factor else None
+    # 数据过旧时，标签如实标注，避免用旧评语参与展示
+    label_stale = False
+    if stale is not None and stale > 30 and label and label != "—":
+        label = f"{label}(旧)" if stale <= 60 else f"{label}({stale}天前)"
+        label_stale = True
+
+    if hmm_signal == "sell":
+        verdict, level = "卖出", "sell"
+    elif hmm_signal == "buy":
+        if quality == "strong":
+            verdict, level = "强烈买入", "strong_buy"
+        elif quality == "neutral":
+            verdict, level = "买入", "buy"
+        elif quality == "weak":
+            # 确认因子质量确实差（非数据过旧）→ 不追高
+            verdict, level = "观察", "watch"
+        else:   # unknown（无因子数据或过旧）→ 信任 HMM 时机，标注质量未知
+            verdict, level = "买入", "buy"
+    else:  # hold
+        if quality == "strong":
+            verdict, level = "持有关注", "hold_strong"
+        elif quality == "neutral":
+            verdict, level = "持有观望", "hold"
+        else:
+            verdict, level = "观望", "wait"
+
+    # 冲突标记：factor 与 HMM 方向明显背离时提示（仅在因子数据新鲜时有意义）
+    conflict = False
+    if hmm_signal == "buy" and quality == "weak":
+        conflict = True
+    if hmm_signal == "sell" and quality == "strong":
+        conflict = True
+    if hmm_signal == "hold" and quality == "strong" and pct is not None and pct >= 90:
+        conflict = True   # 质量极高但 HMM 给的持有，属背离
+
+    return {
+        "verdict": verdict,
+        "level": level,
+        "conflict": conflict,
+        "factor_pct": pct,
+        "factor_label": label,
+        "factor_label_stale": label_stale,
+        "factor_date": factor.get("trade_date") if factor else None,
+        "factor_stale_days": stale,
+    }
+
+
+def _build_stock_response(usable: dict, code: str) -> dict:
+    """组装个股信号响应（DB 主路径与按需兜底共用），并附加统一融合评价。"""
+    data = json.loads(usable["model_json"]) if usable.get("model_json") else {}
+    factor = _fetch_factor_score(code)
+    fused = _fuse_verdict(
+        usable.get("signal") or "hold",
+        usable.get("confidence"),
+        factor,
+    )
+    return {
+        "stock_code": code,
+        "trade_date": usable["trade_date"],
+        **{k: usable[k] for k in (
+            "market", "n_states", "state_now", "regime", "prob_bull",
+            "prob_neutral", "prob_bear", "signal", "confidence",
+            "buy_price", "target_price", "stop_price", "reason", "ticker_name")},
+        "model": data.get("per_model") or {},
+        "fused_verdict": fused,
+        "factor": factor,
+        "from_db": bool(usable.get("model_json")),
+    }
+
+
 # ── API 端点 ──────────────────────────────────────────────────────────────────
 
 
@@ -425,10 +561,20 @@ async def get_hmm_watchlist(current_user: User = Depends(get_current_user)):
         latest_date = rows[0]["trade_date"] if rows else None
         is_fresh = bool(latest_date) and latest_date >= today
 
+    # 附加统一融合评价：factor 质量 × HMM 时机（供卡片/徽章使用唯一 verdict）
+    enriched = []
+    for r in rows:
+        item = dict(r)
+        factor = _fetch_factor_score(item["stock_code"])
+        item["fused_verdict"] = _fuse_verdict(
+            item.get("signal") or "hold", item.get("confidence"), factor)
+        item["factor"] = factor
+        enriched.append(item)
+
     return {
         "latest_trade_date": latest_date,
         "fresh": is_fresh,
-        "signals": [dict(r) for r in rows],
+        "signals": enriched,
     }
 
 
@@ -462,17 +608,7 @@ async def get_hmm_signal(
         usable = None
 
     if usable is not None:
-        data = json.loads(usable["model_json"]) if usable.get("model_json") else {}
-        return {
-            "stock_code": code,
-            "trade_date": usable["trade_date"],
-            **{k: usable[k] for k in (
-                "market", "n_states", "state_now", "regime", "prob_bull",
-                "prob_neutral", "prob_bear", "signal", "confidence",
-                "buy_price", "target_price", "stop_price", "reason", "ticker_name")},
-            "model": data.get("per_model") or {},
-            "from_db": True,
-        }
+        return _build_stock_response(usable, code)
 
     # ── 按需兜底（互斥） ──────────────────────────────────────────────────
     lock = await _lock_for(code)
@@ -507,6 +643,8 @@ async def get_hmm_signal(
             usable = row_to_write
 
     data = json.loads(usable["model_json"]) if usable.get("model_json") else {}
+    factor = _fetch_factor_score(code)
+    fused = _fuse_verdict(usable.get("signal") or "hold", usable.get("confidence"), factor)
     return {
         "stock_code": code,
         "trade_date": usable["trade_date"],
@@ -515,6 +653,8 @@ async def get_hmm_signal(
             "prob_neutral", "prob_bear", "signal", "confidence",
             "buy_price", "target_price", "stop_price", "reason", "ticker_name")},
         "model": data.get("per_model") or {},
+        "fused_verdict": fused,
+        "factor": factor,
         "from_db": bool(usable.get("model_json")),
     }
 

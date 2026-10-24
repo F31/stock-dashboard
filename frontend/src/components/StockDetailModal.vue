@@ -11,7 +11,12 @@
             <span :class="['badge', badgeClass]">{{ marketLabel }}</span>
           </div>
           <div class="hdr-right">
-            <span v-if="quanScore" :class="['quan-badge', quanBadgeCls]">
+            <span v-if="hmmSignal && hmmSignal.fused_verdict" :class="['quan-badge', hdrBadgeCls]"
+                  :title="'统一评价（质量×时机）。质量=' + (hmmSignal.fused_verdict.factor_label || '无评分') + '，时机=HMM ' + hmmSignal.signal">
+              {{ hmmSignal.fused_verdict.verdict }}<em v-if="hmmSignal.fused_verdict.factor_pct != null">({{ Math.round(hmmSignal.fused_verdict.factor_pct) }})</em>
+              <em v-else>({{ hmmSignal.fused_verdict.factor_label || '无评分' }})</em>
+            </span>
+            <span v-else-if="quanScore" :class="['quan-badge', quanBadgeCls]">
               {{ quanScore.label }}<em>({{ Math.round(quanScore.percentile_score) }})</em>
             </span>
             <button class="close-btn" @click="$emit('close')">×</button>
@@ -92,12 +97,14 @@
               </svg>
             </div>
 
-            <!-- HMM 买卖点信号 -->
+            <!-- HMM 买卖点信号 → 统一融合评价 -->
             <div class="hmm-strip" v-if="!isSector && hmmSignal">
-              <div class="hmm-strip-verdict" :class="`hmm-strip-${hmmSignal.signal}`">
-                {{ hmmSignal.signal === 'buy' ? '🔴 建议买入' :
-                   hmmSignal.signal === 'sell' ? '🟢 建议卖出' : '⚪ 持币观望' }}
+              <div class="hmm-strip-verdict" :class="`hmm-strip-${verdictLevelClass}`">
+                {{ verdictLabel }}
                 <em v-if="hmmSignal.confidence != null">置信度 {{ hmmSignal.confidence }}%</em>
+              </div>
+              <div class="hmm-strip-meta" v-if="verdictMeta">
+                {{ verdictMeta }}
               </div>
               <div class="hmm-strip-prices">
                 <span>买点 <b class="c-up">{{ hmmSignal.buy_price != null ? hmmSignal.buy_price.toFixed(2) : '--' }}</b></span>
@@ -221,6 +228,17 @@ const quanBadgeCls = computed(() => {
   if (p >= 50) return 'qb-neutral'
   return 'qb-avoid'
 })
+// 统一融合评价的徽章样式（映射 verdict level → 颜色）
+const hdrBadgeCls = computed(() => {
+  const fv = hmmSignal.value?.fused_verdict
+  if (!fv) return ''
+  const level = fv.level
+  if (level === 'strong_buy' || level === 'buy') return 'qb-strong'
+  if (level === 'sell') return 'qb-avoid'
+  if (level === 'hold_strong') return 'qb-buy'
+  if (level === 'watch') return 'qb-watch'
+  return 'qb-neutral'
+})
 const emit = defineEmits(['close', 'notes-saved'])
 
 const activeTab = ref(props.initialTab)
@@ -261,6 +279,38 @@ async function loadHmmSignal() {
   }
 }
 onMounted(loadHmmSignal)
+
+// ── 统一融合评价展示（factor 质量 × HMM 时机）───────────────────────────────
+const fusedVerdict = computed(() => hmmSignal.value?.fused_verdict || null)
+
+const verdictLabel = computed(() => {
+  const fv = fusedVerdict.value
+  if (fv?.verdict) return fv.verdict
+  // 无融合数据时退化为原始 HMM
+  const s = hmmSignal.value?.signal
+  if (s === 'buy') return '建议买入'
+  if (s === 'sell') return '建议卖出'
+  return '持币观望'
+})
+
+const verdictLevelClass = computed(() => {
+  const fv = fusedVerdict.value
+  if (fv?.level) return fv.level
+  return hmmSignal.value?.signal || 'hold'
+})
+
+// 融合说明：展示 质量(factor) × 时机(HMM) 两份输入与冲突提示
+const verdictMeta = computed(() => {
+  const fv = fusedVerdict.value
+  const hmm = hmmSignal.value
+  if (!fv || !hmm) return ''
+  const factorLabel = fv.factor_label || (fv.factor_pct == null ? '无评分' : fv.factor_pct >= 75 ? '推荐' : fv.factor_pct >= 50 ? '中性' : '回避')
+  const factorTxt = fv.factor_pct != null ? `${factorLabel}(${Math.round(fv.factor_pct)})` : factorLabel
+  const hmmTxt = hmm.signal === 'buy' ? '技术强' : hmm.signal === 'sell' ? '技术弱' : '技术中性'
+  let tip = `质量:${factorTxt} · 时机:${hmmTxt}`
+  if (fv.conflict) tip += ' ⚠ 维度背离'
+  return tip
+})
 
 function fmt(v, digits = 2, suffix = '') {
   return v != null ? v.toFixed(digits) + suffix : '--'
@@ -538,6 +588,7 @@ async function removeReport(r) {
 .qb-buy    { background: #d1fae5; color: #047857; }
 .qb-neutral{ background: #dbeafe; color: #1d4ed8; }
 .qb-avoid  { background: #fee2e2; color: #dc2626; }
+.qb-watch  { background: #fef3c7; color: #b45309; }
 .stock-name { font-size: 18px; font-weight: 800; color: #111827; }
 .stock-code { font-size: 13px; color: #6b7280; }
 .badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 20px; }
@@ -623,10 +674,18 @@ async function removeReport(r) {
   font-size: 0.9em; font-weight: 800;
   padding: 2px 10px; border-radius: 16px;
 }
+.hmm-strip-strong_buy,
 .hmm-strip-buy  { background: #fee2e2; color: #dc2626; }
 .hmm-strip-sell { background: #dcfce7; color: #15803d; }
-.hmm-strip-hold { background: #f3f4f6; color: #6b7280; }
+.hmm-strip-hold,
+.hmm-strip-hold_strong { background: #dbeafe; color: #1d4ed8; }
+.hmm-strip-watch,
+.hmm-strip-wait { background: #fef3c7; color: #b45309; }
 .hmm-strip-verdict em { font-style: normal; font-size: 0.72em; font-weight: 600; color: #6b7280; }
+.hmm-strip-meta {
+  font-size: 0.72em; color: #6b7280; margin-top: 5px;
+  display: flex; gap: 6px; align-items: center;
+}
 .hmm-strip-prices {
   display: flex; gap: 16px; margin-top: 7px; font-size: 0.78em; color: #6b7280;
 }

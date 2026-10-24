@@ -597,14 +597,25 @@
               </div>
 
               <template v-if="detailModal.hmm">
-                <!-- 信号徽章 + 概率条 -->
+                <!-- 信号徽章 + 概率条（统一融合评价 verdict） -->
                 <div class="hmm-overview">
-                  <div class="hmm-verdict" :class="`hmm-${detailModal.hmm.signal}`">
-                    {{ detailModal.hmm.signal === 'buy' ? '🔴 建议买入' :
-                       detailModal.hmm.signal === 'sell' ? '🟢 建议卖出' : '⚪ 持币观望' }}
+                  <div class="hmm-verdict" :class="`hmm-${detailModal.hmm.fused_verdict?.level || detailModal.hmm.signal}`">
+                    {{ detailModal.hmm.fused_verdict?.verdict || '持币观望' }}
                     <span class="hmm-regime" v-if="detailModal.hmm.regime">
                       {{ {bull:'牛态', range:'震荡', bear:'熊态'}[detailModal.hmm.regime] || detailModal.hmm.regime }}
                     </span>
+                    <span class="hmm-conf" v-if="detailModal.hmm.confidence != null">置信度 {{ detailModal.hmm.confidence }}%</span>
+                  </div>
+                  <!-- 双维度说明：质量(factor) × 时机(HMM) -->
+                  <div class="hmm-meta" v-if="detailModal.hmm.fused_verdict">
+                    <span class="meta-kv">质量 <b>{{
+                      detailModal.hmm.fused_verdict.factor_label || '无评分'
+                    }}<template v-if="detailModal.hmm.fused_verdict.factor_pct != null">({{ Math.round(detailModal.hmm.fused_verdict.factor_pct) }})</template></b></span>
+                    <span class="meta-kv">时机 <b>{{
+                      detailModal.hmm.signal === 'buy' ? '技术强' :
+                      detailModal.hmm.signal === 'sell' ? '技术弱' : '技术中性'
+                    }}</b></span>
+                    <span v-if="detailModal.hmm.fused_verdict.conflict" class="meta-conf">⚠ 两维度背离，建议谨慎</span>
                   </div>
                   <div class="hmm-prob-bar">
                     <div class="hmm-prob-seg seg-bull" :style="{ width: ((detailModal.hmm.prob_bull||0)*100).toFixed(0)+'%' }"
@@ -618,9 +629,6 @@
                     <span class="c-red">牛 {{ ((detailModal.hmm.prob_bull||0)*100).toFixed(0) }}%</span>
                     <span class="c-gray">震 {{ ((detailModal.hmm.prob_neutral||0)*100).toFixed(0) }}%</span>
                     <span class="c-green">熊 {{ ((detailModal.hmm.prob_bear||0)*100).toFixed(0) }}%</span>
-                    <span class="hmm-conf" v-if="detailModal.hmm.confidence != null">
-                      置信度 {{ detailModal.hmm.confidence }}%
-                    </span>
                   </div>
                 </div>
 
@@ -2031,9 +2039,19 @@ function oppTagTip(row) {
   font-size: 1em; font-weight: 800;
   padding: 3px 12px; border-radius: 20px;
 }
+.hmm-strong_buy,
 .hmm-buy  { background: #fee2e2; color: #dc2626; }
 .hmm-sell { background: #dcfce7; color: #15803d; }
-.hmm-hold { background: #f3f4f6; color: #6b7280; }
+.hmm-hold,
+.hmm-hold_strong { background: #dbeafe; color: #1d4ed8; }
+.hmm-watch,
+.hmm-wait { background: #fef3c7; color: #b45309; }
+.hmm-meta {
+  display: flex; align-items: center; gap: 14px;
+  font-size: 0.72em; color: #6b7280; margin-top: 8px;
+}
+.hmm-meta b { color: #374151; }
+.meta-conf { color: #dc2626; font-weight: 700; }
 .hmm-regime {
   font-size: 0.72em; font-weight: 600; color: #6b7280;
   background: #fff; border: 1px solid #e2e8f0;
