@@ -244,6 +244,39 @@ export const useStockStore = defineStore('stocks', {
     },
 
     /**
+     * 将价格刷新结果（30 秒轮询或 SSE 推送）就地合并进 realtime，
+     * 价格未变的卡片不触发重渲染。
+     */
+    applyPriceItems(items) {
+      for (const item of items) {
+        const key = `${item.market}:${item.stock_code}`
+        if (this.realtime[key]) {
+          for (const f of PRICE_FIELDS) {
+            if (item[f] != null) this.realtime[key][f] = item[f]
+          }
+        } else {
+          // First-time entry before a full refresh completes
+          this.realtime[key] = {
+            stock_name: item.stock_name, price: item.price,
+            change: item.change, change_pct: item.change_pct,
+            prev_close: item.prev_close, open: item.open,
+            high: item.high, low: item.low,
+            volume: item.volume, amount: item.amount,
+            turnover_rate: item.turnover_rate, amplitude: item.amplitude,
+            pe: item.pe, pe_ttm: item.pe_ttm ?? null,
+            market_cap: item.market_cap, float_market_cap: item.float_market_cap,
+            up_count: item.up_count, down_count: item.down_count,
+            board_type: item.board_type || '', item_type: item.item_type || 'stock',
+            news: [], chart_data: [],
+            profit_growth_rate: null, roe: null, debt_ratio: null,
+            cash_profit_ratio: null, peg: null, signal: null,
+            capex: null, capex_period: '',
+          }
+        }
+      }
+    },
+
+    /**
      * Fast price-only refresh (30-second auto cycle).
      * Skips news and financial snapshots; only updates price fields in-place
      * so cards whose price hasn't changed are not re-rendered.
@@ -252,32 +285,7 @@ export const useStockStore = defineStore('stocks', {
       if (this.stocks.length === 0) return
       try {
         const res = await apiRefreshPriceOnly()
-        for (const item of res.data) {
-          const key = `${item.market}:${item.stock_code}`
-          if (this.realtime[key]) {
-            for (const f of PRICE_FIELDS) {
-              if (item[f] != null) this.realtime[key][f] = item[f]
-            }
-          } else {
-            // First-time entry before a full refresh completes
-            this.realtime[key] = {
-              stock_name: item.stock_name, price: item.price,
-              change: item.change, change_pct: item.change_pct,
-              prev_close: item.prev_close, open: item.open,
-              high: item.high, low: item.low,
-              volume: item.volume, amount: item.amount,
-              turnover_rate: item.turnover_rate, amplitude: item.amplitude,
-              pe: item.pe, pe_ttm: item.pe_ttm ?? null,
-              market_cap: item.market_cap, float_market_cap: item.float_market_cap,
-              up_count: item.up_count, down_count: item.down_count,
-              board_type: item.board_type || '', item_type: item.item_type || 'stock',
-              news: [], chart_data: [],
-              profit_growth_rate: null, roe: null, debt_ratio: null,
-              cash_profit_ratio: null, peg: null, signal: null,
-              capex: null, capex_period: '',
-            }
-          }
-        }
+        this.applyPriceItems(res.data)
       } catch (_) {
         // Price refresh failures are silent — full refresh will catch up
       }

@@ -390,7 +390,7 @@ import { useStockStore } from '../stores/stockStore'
 import { useAuthStore } from '../stores/authStore.js'
 import { isMarketOpen, msUntilNextOpen, initTradeCalendar, jitter } from '../utils/marketTime'
 import { getThemeMode, setThemeMode, applyTheme } from '../utils/theme'
-import { fetchQuanScores, fetchSectorTop5ByChange, fetchSectorTop5, fetchStockPreview, fetchHmmWatchlist } from '../api/index.js'
+import { fetchQuanScores, fetchSectorTop5ByChange, fetchSectorTop5, fetchStockPreview, fetchHmmWatchlist, streamPrices } from '../api/index.js'
 
 // ── Always on first paint ───────────────────────────────────────────────────
 import StockCard      from '../components/StockCard.vue'
@@ -476,6 +476,8 @@ async function loadHmmSignals() {
         regime: row.regime,
         confidence: row.confidence,
         reason: row.reason,
+        fused_verdict: row.fused_verdict || null,
+        factor: row.factor || null,
       }
     }
     hmmSignalsMap.value = map
@@ -992,11 +994,59 @@ function stopRefreshTimer() {
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null }
 }
 
+// ── SSE 行情推送（替代 30 秒轮询；失败自动回退轮询）──
+let stopPriceStream = null
+let sseActive = false
+let _sseRetries = 0
+
+function startPriceStream() {
+  stopPriceStream = streamPrices({
+    onData: (items) => {
+      _sseRetries = 0
+      store.applyPriceItems(items)
+      lastUpdate.value = fmtTime()
+    },
+    onClose: () => {
+      if (stopPriceStream === null) return  // 手动停止，不重连
+      stopPriceStream = null
+      sseActive = false
+      _sseRetries++
+      if (_sseRetries <= 3) {
+        // 短暂断线：10s 后重连
+        refreshTimer = setTimeout(() => { refreshTimer = null; startPriceStream() }, 10000)
+      } else {
+        scheduleNextRefresh()  // 连续失败 → 回退传统轮询
+      }
+    },
+  })
+  sseActive = true
+  scheduleNextRefresh()  // 切换为 SSE 模式定时器（只保留 5 分钟完整刷新）
+}
+
+function stopPriceStreamFn() {
+  const s = stopPriceStream
+  stopPriceStream = null
+  sseActive = false
+  if (s) s()
+}
+
+function stopAllAutoRefresh() {
+  stopPriceStreamFn()
+  stopRefreshTimer()
+}
+
 /** 交易时段感知的自动刷新调度器
- *  每 30 秒运行一次价格刷新（快速），每 10 个 tick（约 5 分钟）运行一次完整刷新（含新闻）。
+ *  SSE 模式：价格由推送下发，仅保留每 5 分钟一次完整刷新（新闻/财务快照）。
+ *  轮询模式（SSE 不可用时的降级）：每 30 秒价格刷新，每 10 个 tick 完整刷新。
  */
 function scheduleNextRefresh() {
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null }
+  if (sseActive) {
+    refreshTimer = setInterval(() => {
+      if (isMarketOpen()) refresh()
+    }, 5 * 60 * 1000)
+    return
+  }
   if (isMarketOpen()) {
     refreshTimer = setInterval(() => {
       _autoRefreshTick++
@@ -1019,7 +1069,7 @@ function scheduleNextRefresh() {
 
 onMounted(async () => {
   window.addEventListener('resize', handleResize)
-  window.addEventListener('auth:logout', stopRefreshTimer)
+  window.addEventListener('auth:logout', stopAllAutoRefresh)
 
   // Single request: watchlist metadata + cached prices (if SWR cache is warm)
   const hasPrices = await store.loadWatchlist()
@@ -1037,15 +1087,15 @@ onMounted(async () => {
 
   loadQuanScores()
   loadHmmSignals()
-  scheduleNextRefresh()
+  startPriceStream()
   document.addEventListener('click', closeSysMenu)
   initTradeCalendar()
 })
 
 onUnmounted(() => {
   window.removeEventListener('resize', handleResize)
-  window.removeEventListener('auth:logout', stopRefreshTimer)
-  stopRefreshTimer()
+  window.removeEventListener('auth:logout', stopAllAutoRefresh)
+  stopAllAutoRefresh()
   document.removeEventListener('click', closeSysMenu)
 })
 

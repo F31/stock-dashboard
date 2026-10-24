@@ -104,6 +104,50 @@ export function refreshPriceOnly() {
   return api.post('/stocks/refresh?mode=price')
 }
 
+/**
+ * SSE 行情推送（fetch + ReadableStream 实现 —— EventSource 不支持自定义请求头）。
+ * onData(items)：价格数据变化时回调；onClose(err)：流意外结束/出错时回调。
+ * 返回停止函数（调用后不再触发任何回调）。
+ */
+export function streamPrices({ onData, onClose }) {
+  const controller = new AbortController()
+  ;(async () => {
+    let err = null
+    try {
+      const token = localStorage.getItem('token')
+      const res = await fetch('/api/stocks/stream', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: controller.signal,
+      })
+      if (!res.ok || !res.body) throw new Error(`stream HTTP ${res.status}`)
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buf = ''
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        // SSE 帧以空行分隔；只处理 data 行，": hb" 心跳注释忽略
+        let idx
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const frame = buf.slice(0, idx)
+          buf = buf.slice(idx + 2)
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('data: ')) {
+              try { onData(JSON.parse(line.slice(6))) } catch (_) { /* 忽略坏帧 */ }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      if (controller.signal.aborted) return
+      err = e
+    }
+    if (!controller.signal.aborted && onClose) onClose(err)
+  })()
+  return () => controller.abort()
+}
+
 export function searchStocks(keyword) {
   return api.get(`/stocks/search/${encodeURIComponent(keyword)}`)
 }

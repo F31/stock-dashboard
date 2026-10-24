@@ -161,6 +161,74 @@ async def get_stock_news(code: str, market: str = "A", user=Depends(get_current_
     return news
 
 
+@router.get("/stocks/stream")
+async def stream_prices(request: Request, user=Depends(get_current_user)):
+    """SSE 行情推送：仅在价格数据变化时推送 data 帧，其余时间发心跳注释。
+
+    注意：必须声明在 /stocks/{stock_id} 之前，否则 "stream" 会被当 int 解析。
+
+    - 变化检测：整个 payload 的 md5；未变化 → `: hb` 心跳（防 nginx 读超时断连）。
+    - 上游节奏：每 10s 一次 tick（多数命中 35s 报价缓存，不产生上游请求）；
+      连续 30 次未变化（约 5 分钟，如午休/收盘后）退避为每 60s 拉取一次上游，
+      心跳仍每 10s 一次。
+    """
+    from fastapi.responses import StreamingResponse
+    from database import SessionLocal
+    user_id = user.id
+
+    async def gen():
+        import hashlib
+        import json as _json
+        last_hash = None
+        unchanged = 0
+        tick = 0
+        while True:
+            if await request.is_disconnected():
+                break
+            tick += 1
+            backed_off = unchanged >= 30
+            do_fetch = last_hash is None or (tick % (6 if backed_off else 1)) == 1
+            if not do_fetch:
+                yield ": hb\n\n"
+                await asyncio.sleep(10)
+                continue
+            try:
+                db = SessionLocal()
+                try:
+                    stocks = (db.query(WatchlistItem)
+                              .filter(WatchlistItem.user_id == user_id)
+                              .order_by(WatchlistItem.sort_order)
+                              .all())
+                    stock_items = [s for s in stocks if (s.item_type or "stock") != "sector"]
+                    sector_items = [s for s in stocks if (s.item_type or "stock") == "sector"]
+                    data = await _build_price_result(stocks, stock_items, sector_items)
+                finally:
+                    db.close()
+                blob = _json.dumps([r.model_dump() for r in data],
+                                   ensure_ascii=False, default=str)
+                h = hashlib.md5(blob.encode()).hexdigest()
+                if h != last_hash:
+                    last_hash = h
+                    unchanged = 0
+                    yield f"data: {blob}\n\n"
+                else:
+                    unchanged += 1
+                    yield ": hb\n\n"
+            except Exception as e:
+                logger.debug("SSE price tick error: %s", e)
+                yield ": err\n\n"
+            await asyncio.sleep(10)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # 禁用 nginx 代理缓冲，SSE 帧即时下发
+        },
+    )
+
+
 @router.get("/stocks/{stock_id}")
 async def get_stock_detail(stock_id: int, db: Session = Depends(get_db),
                             user=Depends(get_current_user)):
@@ -503,7 +571,7 @@ async def refresh_stocks(
     try:
         all_snaps = await asyncio.wait_for(
             batch_fetch_financial_snapshots([(s.stock_code, s.market) for s in stock_items]),
-            timeout=30,
+            timeout=10,
         ) if stock_items else []
     except (asyncio.TimeoutError, Exception):
         all_snaps = [{} for _ in stock_items]
