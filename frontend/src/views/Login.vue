@@ -76,10 +76,12 @@ function resolveError(e, isLoginMode) {
   if (isLoginMode) {
     if (status === 401) return '用户名或密码不正确'
     if (status === 403) return '账号已被禁用，请联系管理员'
+    if (status === 429) return detail || '尝试过于频繁，请稍后再试'
     if (status >= 500) return '服务器繁忙，请稍后重试'
     return detail || '登录失败，请重试'
   } else {
     if (status === 403) return detail || '注册功能已关闭，请联系管理员'
+    if (status === 429) return detail || '注册过于频繁，请稍后再试'
     if (status === 400 && detail.includes('已存在')) return '用户名已存在，请直接登录'
     if (status === 422) return '用户名或密码格式不正确'
     if (status >= 500) return '服务器繁忙，请稍后重试'

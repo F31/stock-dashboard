@@ -72,6 +72,31 @@ _host_locks: Dict[str, asyncio.Lock] = {}
 _last_req: Dict[str, float] = {}
 _cb_fails: Dict[str, int] = {}
 _cb_open_until: Dict[str, float] = {}
+_host_stats: Dict[str, Dict[str, int]] = {}   # host -> {"ok": n, "fail": n}
+
+
+def _record_ok(host: str) -> None:
+    s = _host_stats.setdefault(host, {"ok": 0, "fail": 0})
+    s["ok"] += 1
+
+
+def _record_err(host: str) -> None:
+    s = _host_stats.setdefault(host, {"ok": 0, "fail": 0})
+    s["fail"] += 1
+
+
+def stats_snapshot() -> dict:
+    """每个上游主机的成功/失败计数与熔断状态（进程内，供管理端点展示）。"""
+    now = time.monotonic()
+    hosts = set(_host_stats) | set(_cb_fails) | set(_cb_open_until)
+    return {
+        h: {
+            "ok": _host_stats.get(h, {}).get("ok", 0),
+            "fail": _host_stats.get(h, {}).get("fail", 0),
+            "circuit_open": _cb_open_until.get(h, 0.0) > now,
+        }
+        for h in sorted(hosts)
+    }
 
 
 async def get_client(direct: bool = False) -> httpx.AsyncClient:
@@ -170,11 +195,13 @@ async def get(url: str, *, params=None, headers=None, timeout: Optional[float] =
                                         timeout=timeout or DEFAULT_TIMEOUT)
             resp.raise_for_status()
             _record_success(host)
+            _record_ok(host)
             return resp
         except Exception as e:  # noqa: BLE001 — transient network/HTTP errors
             last_exc = e
             if attempt >= attempts:
                 _record_failure(host)
+                _record_err(host)
                 raise
             await asyncio.sleep(0.4 * (attempt + 1))
 

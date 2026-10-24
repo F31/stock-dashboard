@@ -7,10 +7,18 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from database import get_db
-from models import AnalysisFramework
+from models import AnalysisFramework, User
+from routes.auth import get_current_user
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def require_admin(user: User = Depends(get_current_user)) -> User:
+    """写操作（增改删/切换激活）仅管理员可用；读操作任意登录用户可用。"""
+    if (user.role or "user") != "admin":
+        raise HTTPException(403, "需要管理员权限")
+    return user
 
 
 # ── Schemas ───────────────────────────────────────────────────────────────────
@@ -50,13 +58,13 @@ def _to_resp(row: AnalysisFramework) -> dict:
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @router.get("/analysis-frameworks")
-def list_frameworks(db: Session = Depends(get_db)):
+def list_frameworks(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     rows = db.query(AnalysisFramework).order_by(AnalysisFramework.id).all()
     return [_to_resp(r) for r in rows]
 
 
 @router.get("/analysis-frameworks/{fid}")
-def get_framework(fid: int, db: Session = Depends(get_db)):
+def get_framework(fid: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.query(AnalysisFramework).filter(AnalysisFramework.id == fid).first()
     if not row:
         raise HTTPException(404, "Framework not found")
@@ -64,7 +72,7 @@ def get_framework(fid: int, db: Session = Depends(get_db)):
 
 
 @router.post("/analysis-frameworks", status_code=201)
-def create_framework(body: FrameworkUpsert, db: Session = Depends(get_db)):
+def create_framework(body: FrameworkUpsert, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     layer_def, kw_dict, entity_matrix = _resolve_flat(body)
     row = AnalysisFramework(
         name             = body.name.strip(),
@@ -84,7 +92,7 @@ def create_framework(body: FrameworkUpsert, db: Session = Depends(get_db)):
 
 
 @router.put("/analysis-frameworks/{fid}")
-def update_framework(fid: int, body: FrameworkUpsert, db: Session = Depends(get_db)):
+def update_framework(fid: int, body: FrameworkUpsert, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     row = db.query(AnalysisFramework).filter(AnalysisFramework.id == fid).first()
     if not row:
         raise HTTPException(404, "Framework not found")
@@ -102,7 +110,7 @@ def update_framework(fid: int, body: FrameworkUpsert, db: Session = Depends(get_
 
 
 @router.delete("/analysis-frameworks/{fid}", status_code=204)
-def delete_framework(fid: int, db: Session = Depends(get_db)):
+def delete_framework(fid: int, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     row = db.query(AnalysisFramework).filter(AnalysisFramework.id == fid).first()
     if not row:
         raise HTTPException(404, "Framework not found")
@@ -114,7 +122,7 @@ def delete_framework(fid: int, db: Session = Depends(get_db)):
 
 
 @router.post("/analysis-frameworks/{fid}/set-active")
-def set_active(fid: int, db: Session = Depends(get_db)):
+def set_active(fid: int, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     target = db.query(AnalysisFramework).filter(AnalysisFramework.id == fid).first()
     if not target:
         raise HTTPException(404, "Framework not found")

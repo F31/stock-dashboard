@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import time
 
 # 禁用 AKShare 内部 tqdm 进度条（服务端无意义且刷屏日志）
 os.environ.setdefault("TQDM_DISABLE", "1")
@@ -461,6 +462,19 @@ async def _daily_pe_backfill():
         await asyncio.sleep(24 * 3600)
 
 
+async def _daily_db_backup():
+    """Background task: 每日在线备份 SQLite（WAL 安全），按保留份数轮转。"""
+    await asyncio.sleep(1800)  # delay 30 min to avoid startup memory spike
+    while True:
+        try:
+            from database import backup_database
+            path = await asyncio.to_thread(backup_database)
+            logging.info("Daily DB backup done: %s", path)
+        except Exception as exc:
+            logging.warning("Daily DB backup error: %s", exc)
+        await asyncio.sleep(24 * 3600)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from routes.macro import _prefetch_fund_flow
@@ -472,6 +486,7 @@ async def lifespan(app: FastAPI):
     task_pe       = asyncio.create_task(_daily_pe_backfill())
     task_ff       = asyncio.create_task(_prefetch_fund_flow())
     task_risk_t1  = asyncio.create_task(prefetch_risk_t1())
+    task_backup   = asyncio.create_task(_daily_db_backup())
     task_concept  = start_concept_board_poller()
     # 启动盘前分析调度器
     try:
@@ -482,7 +497,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logging.warning(f"Scheduler start error: {e}")
     yield
-    for t in (task_macro, task_capex, task_cleanup, task_pe, task_ff, task_risk_t1, task_concept):
+    for t in (task_macro, task_capex, task_cleanup, task_pe, task_ff, task_risk_t1, task_backup, task_concept):
         t.cancel()
         try:
             await t
@@ -513,6 +528,45 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ── Request metrics middleware ──
+
+@app.middleware("http")
+async def _request_metrics(request, call_next):
+    """记录 /api 请求的耗时与错误计数（进程内指标，见 services/metrics.py）。"""
+    from services import metrics
+    start = time.time()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        path = request.url.path
+        if path.startswith("/api/"):
+            metrics.record(path, status, (time.time() - start) * 1000)
+
+
+# ── Health check ──
+
+@app.get("/api/health")
+async def health():
+    """轻量健康检查：进程存活 + SQLite 可读。"""
+    from services import metrics
+    db_ok = True
+    try:
+        db = next(get_db())
+        db.execute(text("SELECT 1"))
+        db.close()
+    except Exception:
+        db_ok = False
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "db": "ok" if db_ok else "error",
+        "uptime_s": round(metrics.uptime(), 1),
+    }
+
 
 # ── Register routers ──
 

@@ -264,3 +264,15 @@ def list_logs(
             created_at=log.created_at.strftime("%Y-%m-%d %H:%M:%S") if log.created_at else "",
         ) for log in logs],
     )
+
+
+# ── Metrics (admin only) ──
+
+@router.get("/metrics")
+def metrics_overview(current_user: User = Depends(require_admin)):
+    """进程内指标：请求耗时/错误计数 + 上游数据源成功失败与熔断状态。"""
+    from services import metrics as req_metrics, http_client
+    return {
+        "requests": req_metrics.snapshot(),
+        "upstream": http_client.stats_snapshot(),
+    }
