@@ -517,6 +517,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Stock Dashboard", lifespan=lifespan)
 
 # CORS — 本地开发模式用（生产模式走同源无需 CORS）
+_cors_extra = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -526,8 +527,9 @@ app.add_middleware(
         "http://127.0.0.1:8080",
         "http://101.133.238.118",
         "http://101.133.238.118:80",
+        *_cors_extra,
     ],
-    allow_origin_regex=r".*\.trycloudflare\.com$|.*\.csb\.app$",
+    allow_origin_regex=r".*\.trycloudflare\.com$|.*\.csb\.app$|.*\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

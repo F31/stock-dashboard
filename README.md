@@ -156,3 +156,7 @@ python scripts/verify_backup.py
 ### 企业微信通知配置
 
 系统菜单 -> 数据源健康（查看源状态）；提醒中心 -> 通知渠道（管理员）填入企业微信群机器人 Webhook，并点击“测试”。
+
+### Vercel 前端部署
+
+仓库根目录已配置 `vercel.json`，Vercel 会构建 `frontend/` 并输出 `frontend/dist/` 静态站点。前端默认请求同源 `/api`；如果后端部署在独立域名，请在 Vercel 项目环境变量中设置 `VITE_API_BASE_URL`（例如 `https://your-backend.example.com/api`），并在后端环境变量 `CORS_ORIGINS` 中加入 Vercel 域名。注意 Vercel 仅托管静态前端，FastAPI/SQLite/量化流水线仍需部署在云主机。
