@@ -428,3 +428,11 @@ export function fetchEMHot(force = false) {
   return api.get('/hot/eastmoney', { params: force ? { force: true } : {} })
 }
 
+export function fetchEMUpHot(force = false) {
+  return api.get('/hot/em-up', { params: force ? { force: true } : {} })
+}
+
+export function fetchBaiduHot(force = false) {
+  return api.get('/hot/baidu', { params: force ? { force: true } : {} })
+}
+

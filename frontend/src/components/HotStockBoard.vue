@@ -36,6 +36,10 @@
     </div>
 
     <!-- ── Body ── -->
+    <div v-if="currentSlot.fallback" class="hb-fallback">
+      雪球接口当前受限，已切换为东方财富人气榜
+    </div>
+
     <div v-if="currentSlot.loading && !currentSlot.data.length" class="hb-loading">
       <span class="hb-spin">↻</span> 加载中…
     </div>
@@ -67,11 +71,11 @@
           <span :class="['hb-pct', pctCls(item.percent)]">
             {{ fmtPct(item.percent) }}
           </span>
-          <!-- Xueqiu: 热度值 -->
-          <span v-if="activeSource === 'xueqiu'" class="hb-hot">
-            {{ item.hot != null ? '热' + fmtHot(item.hot) : '' }}
+          <!-- 热度值（雪球 / 百度） -->
+          <span v-if="item.hot != null" class="hb-hot">
+            热{{ fmtHot(item.hot) }}
           </span>
-          <!-- EM: 排名变化 -->
+          <!-- 排名变化 -->
           <span v-else class="hb-delta" :class="deltaCls(item.rank_delta)">
             {{ item.rank_delta || '' }}
           </span>
@@ -83,14 +87,16 @@
 
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
-import { fetchXueqiuHot, fetchEMHot } from '../api/index.js'
+import { fetchXueqiuHot, fetchEMHot, fetchEMUpHot, fetchBaiduHot } from '../api/index.js'
 
 const emit = defineEmits(['open-stock'])
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const SOURCES = [
-  { key: 'xueqiu',    label: '🔥 雪球热股榜' },
   { key: 'eastmoney', label: '📊 东方财富人气榜' },
+  { key: 'emup',      label: '📈 东方财富飙升榜' },
+  { key: 'baidu',     label: '🔎 百度热搜' },
+  { key: 'xueqiu',    label: '🔥 雪球热股榜' },
 ]
 
 const XQ_TYPES = [
@@ -102,29 +108,29 @@ const XQ_TYPES = [
 const CACHE_TTL = 5 * 60 * 1000  // 5 min frontend cache
 
 // ── State ─────────────────────────────────────────────────────────────────────
-const activeSource = ref('xueqiu')
+const activeSource = ref('eastmoney')
 const activeXqType = ref(10)
 
 // Each slot: { data, ts, loading, error, stale }
 function makeSlot() {
-  return reactive({ data: [], ts: 0, loading: false, error: false, stale: false })
+  return reactive({ data: [], ts: 0, loading: false, error: false, stale: false, fallback: false })
 }
 
 const slots = {
+  eastmoney: { default: makeSlot() },
+  emup:      { default: makeSlot() },
+  baidu:     { default: makeSlot() },
   xueqiu: {
     10: makeSlot(),
     11: makeSlot(),
     12: makeSlot(),
-  },
-  eastmoney: {
-    default: makeSlot(),
   },
 }
 
 const currentSlot = computed(() =>
   activeSource.value === 'xueqiu'
     ? slots.xueqiu[activeXqType.value]
-    : slots.eastmoney.default
+    : slots[activeSource.value].default
 )
 
 // ── Fetch logic ───────────────────────────────────────────────────────────────
@@ -136,11 +142,21 @@ async function loadIfNeeded(force = false) {
   slot.loading = true
   slot.error   = false
   slot.stale   = false
+  slot.fallback = false
   try {
-    let list = [], stale = false
+    let list = [], stale = false, fallback = false
     if (activeSource.value === 'xueqiu') {
       // force=true 时透传给后端，清除退避状态
       const res = await fetchXueqiuHot(activeXqType.value, force)
+      list  = Array.isArray(res.data?.data) ? res.data.data : []
+      stale = !!res.data?.stale
+      fallback = !!res.data?.fallback
+    } else if (activeSource.value === 'emup') {
+      const res = await fetchEMUpHot(force)
+      list  = Array.isArray(res.data?.data) ? res.data.data : []
+      stale = !!res.data?.stale
+    } else if (activeSource.value === 'baidu') {
+      const res = await fetchBaiduHot(force)
       list  = Array.isArray(res.data?.data) ? res.data.data : []
       stale = !!res.data?.stale
     } else {
@@ -152,6 +168,7 @@ async function loadIfNeeded(force = false) {
       slot.data  = list
       slot.ts    = Date.now()
       slot.stale = stale
+      slot.fallback = fallback
     } else {
       // truly empty: keep previous data if any, mark error only when nothing to show
       if (!slot.data.length) slot.error = true
@@ -314,6 +331,13 @@ function fmtTs(ts) {
 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 
 /* ── Loading / Empty ── */
+.hb-fallback {
+  padding: 6px 12px;
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12px;
+}
 .hb-loading, .hb-empty {
   padding: 28px;
   text-align: center;

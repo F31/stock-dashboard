@@ -1,4 +1,8 @@
-"""Hot stocks service — Xueqiu hot list + EastMoney popularity ranking.
+"""Hot stocks service — multi-source hot lists (EastMoney / Baidu / Xueqiu).
+
+EastMoney popularity is the primary source; EastMoney surging list and Baidu
+hot search provide additional independent signals; Xueqiu is optional because
+datacenter IPs are usually blocked by its EdgeOne verification.
 
 Resilience strategy:
   - Two-layer cache: fresh (5 min TTL) + stale (persists forever, updated on success).
@@ -13,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime
 
 import httpx
 
@@ -98,9 +103,9 @@ _xq_token_ts: float = 0.0
 _XQ_TOKEN_MAX_AGE = 21600          # proactive refresh after 6 h
 _xq_lock = asyncio.Lock()
 
-# Xueqiu has Alibaba Cloud WAF (acw_tc challenge).
-# Single GET to homepage only returns acw_tc; a second GET to /hq
-# resolves the JS challenge and yields xq_a_token.
+# Xueqiu now serves a Tencent EdgeOne security-verification page to some IPs
+# (notably cloud datacenter IPs), so the cookie flow below may never yield
+# xq_a_token. The route layer falls back to EastMoney's hot list when that happens.
 _XQ_BROWSER_HEADERS = {
     "User-Agent": _UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -113,16 +118,19 @@ _XQ_API_HEADERS = {"User-Agent": _UA, "Referer": "https://xueqiu.com/"}
 
 
 async def _refresh_xq_token() -> str:
-    """Two-request flow to bypass Xueqiu's WAF cookie challenge.
+    """Attempt the two-request cookie flow.
 
-    1st GET  → xueqiu.com/    → sets acw_tc (WAF probe cookie)
-    2nd GET  → xueqiu.com/hq  → resolves challenge → sets xq_a_token
+    1st GET  → xueqiu.com/    → sets acw_tc
+    2nd GET  → xueqiu.com/hq  → may yield xq_a_token
+    Raises RuntimeError when EdgeOne verification blocks the request.
     """
     async with httpx.AsyncClient(timeout=15, follow_redirects=True) as c:
-        await c.get("https://xueqiu.com/", headers=_XQ_BROWSER_HEADERS)
-        await c.get("https://xueqiu.com/hq",  headers=_XQ_BROWSER_HEADERS)
+        r1 = await c.get("https://xueqiu.com/", headers=_XQ_BROWSER_HEADERS)
+        await c.get("https://xueqiu.com/hq", headers=_XQ_BROWSER_HEADERS)
         token = c.cookies.get("xq_a_token")
     if not token:
+        if "Security Verification" in r1.text or "EdgeOne" in r1.headers.get("server", ""):
+            raise RuntimeError("Xueqiu EdgeOne verification required — cloud IP blocked")
         raise RuntimeError("xq_a_token not found after two-request WAF bypass")
     logger.info("Xueqiu token refreshed (two-request WAF bypass)")
     return token
@@ -265,7 +273,14 @@ async def _fetch_prices_tx(codes: list[str]) -> dict[str, dict]:
     """
     if not codes:
         return {}
-    syms = ",".join(("sh" if c.startswith("6") else "sz") + c for c in codes)
+    def _tx_symbol(c: str) -> str:
+        if c.startswith("6"):
+            return "sh" + c
+        if c[:1] in ("4", "8", "9"):
+            return "bj" + c
+        return "sz" + c
+
+    syms = ",".join(_tx_symbol(c) for c in codes)
     try:
         async with httpx.AsyncClient(
             timeout=10, transport=_EM_TRANSPORT
@@ -389,6 +404,155 @@ async def fetch_em_hot() -> dict:
 
     except Exception as exc:
         logger.warning("EastMoney hot fetch failed: %s", exc)
+        _on_failure(cache_key)
+        stale = _get_stale(cache_key)
+        return _result(stale or [], stale=stale is not None)
+
+# ── EastMoney surging list (飙升榜) ───────────────────────────────────────────
+_EM_UP_URL  = "https://emappdata.eastmoney.com/stockrank/getAllHisRcList"
+
+
+async def fetch_em_up_hot() -> dict:
+    """EastMoney surging (rank-change) list, prices via Tencent."""
+    cache_key = "em:up"
+
+    fresh = _get_fresh(cache_key)
+    if fresh is not None:
+        return _result(fresh)
+
+    if _is_backed_off(cache_key):
+        stale = _get_stale(cache_key)
+        return _result(stale or [], stale=stale is not None)
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=15, follow_redirects=True, transport=_EM_TRANSPORT
+        ) as c:
+            r = await c.post(_EM_UP_URL, json=_EM_RANK_BODY, headers=_EM_HEADERS)
+
+        if r.status_code != 200:
+            logger.warning("EM up-rank list HTTP %d", r.status_code)
+            _on_failure(cache_key)
+            return _result(_get_stale(cache_key) or [], stale=True)
+
+        rank_items = r.json().get("data") or []
+        if not rank_items:
+            logger.warning("EM up-rank list returned empty data")
+            _on_failure(cache_key)
+            return _result(_get_stale(cache_key) or [], stale=True)
+
+        codes = [it["sc"][2:] for it in rank_items if it.get("sc") and len(it["sc"]) > 2]
+        price_map = await _fetch_prices_tx(codes)
+
+        result = []
+        for i, rank_row in enumerate(rank_items[:20]):
+            sc: str = rank_row.get("sc") or ""
+            code = sc[2:] if len(sc) > 2 else sc
+            pr = price_map.get(code, {})
+            hrc = _safe_float(rank_row.get("hrc"))
+            result.append({
+                "rank":        i + 1,
+                "code":        code,
+                "market":      "A",
+                "name":        pr.get("name") or "",
+                "percent":     pr.get("change_pct"),
+                "price":       pr.get("price"),
+                "current_rank": int(rank_row.get("rk") or 0),
+                "rank_delta":  "↑" if (hrc or 0) > 0 else ("↓" if (hrc or 0) < 0 else "—"),
+            })
+
+        if result:
+            _on_success(cache_key, result)
+            return _result(result)
+
+        _on_failure(cache_key)
+        return _result(_get_stale(cache_key) or [], stale=True)
+
+    except Exception as exc:
+        logger.warning("EastMoney up-rank fetch failed: %s", exc)
+        _on_failure(cache_key)
+        stale = _get_stale(cache_key)
+        return _result(stale or [], stale=stale is not None)
+
+
+# ── Baidu finance hot search ──────────────────────────────────────────────────
+_BAIDU_HOT_URL = "https://finance.pae.baidu.com/selfselect/listsugrecomm"
+_BAIDU_HEADERS = {
+    "User-Agent": _UA,
+    "Referer": "https://gushitong.baidu.com/",
+    "Accept": "application/json",
+}
+
+
+async def fetch_baidu_hot() -> dict:
+    """Baidu Stock (股市通) A-share hot-search list."""
+    cache_key = "bd:hot"
+
+    fresh = _get_fresh(cache_key)
+    if fresh is not None:
+        return _result(fresh)
+
+    if _is_backed_off(cache_key):
+        stale = _get_stale(cache_key)
+        return _result(stale or [], stale=stale is not None)
+
+    now = datetime.now()
+    params = {
+        "bizType": "wisexmlnew",
+        "dsp": "iphone",
+        "product": "search",
+        "style": "tablelist",
+        "market": "ab",
+        "type": "今日",
+        "day": now.strftime("%Y%m%d"),
+        "hour": now.hour,
+        "pn": "0",
+        "rn": "20",
+        "finClientType": "pc",
+    }
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=15, follow_redirects=True, transport=_EM_TRANSPORT
+        ) as c:
+            r = await c.get(_BAIDU_HOT_URL, params=params, headers=_BAIDU_HEADERS)
+
+        if r.status_code != 200:
+            logger.warning("Baidu hot list HTTP %d", r.status_code)
+            _on_failure(cache_key)
+            return _result(_get_stale(cache_key) or [], stale=True)
+
+        body = ((r.json().get("Result") or {}).get("list") or {}).get("body") or []
+        result = []
+        for i, it in enumerate(body[:20]):
+            code = str(it.get("code") or "").strip()
+            if not code:
+                continue
+            pct_raw = str(it.get("pxChangeRate") or "").replace("%", "").replace("+", "")
+            pct = _safe_float(pct_raw)
+            heat = _safe_float(it.get("heat"))
+            rank_diff = _safe_float(it.get("rankDiff"))
+            result.append({
+                "rank":        i + 1,
+                "code":        code,
+                "market":      "A",
+                "name":        str(it.get("name") or ""),
+                "percent":     round(pct, 2) if pct is not None else None,
+                "hot":         int(heat) if heat is not None else None,
+                "block":       str(it.get("blockName") or ""),
+                "rank_change": int(rank_diff) if rank_diff is not None else 0,
+                "rank_delta":  "↑" if (rank_diff or 0) > 0 else ("↓" if (rank_diff or 0) < 0 else "—"),
+            })
+
+        if result:
+            _on_success(cache_key, result)
+            return _result(result)
+
+        _on_failure(cache_key)
+        return _result(_get_stale(cache_key) or [], stale=True)
+
+    except Exception as exc:
+        logger.warning("Baidu hot fetch failed: %s", exc)
         _on_failure(cache_key)
         stale = _get_stale(cache_key)
         return _result(stale or [], stale=stale is not None)

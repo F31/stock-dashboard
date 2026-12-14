@@ -3,7 +3,7 @@ import logging
 from fastapi import APIRouter, Depends, Query
 from routes.auth import get_current_user
 from services.hot_service import (
-    fetch_xueqiu_hot, fetch_em_hot,
+    fetch_xueqiu_hot, fetch_em_hot, fetch_em_up_hot, fetch_baidu_hot,
     _fresh, _stale, _failures, _last_fail,
 )
 
@@ -27,11 +27,21 @@ async def get_xueqiu_hot(
     if force:
         _clear_backoff(f"xq:{type}")
     result = await fetch_xueqiu_hot(type)
+    items = result["items"]
+    stale = result["stale"]
+    fallback = False
+    if not items:
+        em = await fetch_em_hot()
+        if em["items"]:
+            items = em["items"]
+            stale = em["stale"]
+            fallback = True
     return {
-        "data":   result["items"],
-        "stale":  result["stale"],
-        "source": "xueqiu",
-        "type":   type,
+        "data":     items,
+        "stale":    stale,
+        "source":   "eastmoney" if fallback else "xueqiu",
+        "fallback": fallback,
+        "type":     type,
     }
 
 
@@ -47,4 +57,36 @@ async def get_em_hot(
         "data":   result["items"],
         "stale":  result["stale"],
         "source": "eastmoney",
+    }
+
+
+@router.get("/hot/em-up")
+async def get_em_up_hot(
+    force: bool = Query(False, description="强制清除退避状态并重新获取"),
+    user=Depends(get_current_user),
+):
+    if force:
+        _clear_backoff("em:up")
+    result = await fetch_em_up_hot()
+    return {
+        "data":     result["items"],
+        "stale":    result["stale"],
+        "source":   "eastmoney-up",
+        "fallback": False,
+    }
+
+
+@router.get("/hot/baidu")
+async def get_baidu_hot(
+    force: bool = Query(False, description="强制清除退避状态并重新获取"),
+    user=Depends(get_current_user),
+):
+    if force:
+        _clear_backoff("bd:hot")
+    result = await fetch_baidu_hot()
+    return {
+        "data":     result["items"],
+        "stale":    result["stale"],
+        "source":   "baidu",
+        "fallback": False,
     }
