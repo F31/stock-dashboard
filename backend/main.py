@@ -26,6 +26,8 @@ from routes.quan import router as quan_router
 from routes.hmm import router as hmm_router
 from routes.risk import router as risk_router
 from routes.hot import router as hot_router
+from routes.portfolio import router as portfolio_router
+from routes.alerts import router as alerts_router
 from database import engine, Base, get_db
 from models import (  # noqa: F401 — ensures tables are registered
     User, LLMConfig, StockReport,
@@ -488,6 +490,8 @@ async def lifespan(app: FastAPI):
     task_risk_t1  = asyncio.create_task(prefetch_risk_t1())
     task_backup   = asyncio.create_task(_daily_db_backup())
     task_concept  = start_concept_board_poller()
+    from services.alert_engine import alert_engine_loop
+    task_alerts   = asyncio.create_task(alert_engine_loop())
     # 启动盘前分析调度器
     try:
         from premarket.scheduler import start as sched_start, stop as sched_stop
@@ -497,7 +501,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logging.warning(f"Scheduler start error: {e}")
     yield
-    for t in (task_macro, task_capex, task_cleanup, task_pe, task_ff, task_risk_t1, task_backup, task_concept):
+    for t in (task_macro, task_capex, task_cleanup, task_pe, task_ff, task_risk_t1, task_backup, task_concept, task_alerts):
         t.cancel()
         try:
             await t
@@ -586,6 +590,8 @@ app.include_router(quan_router, prefix="/api")
 app.include_router(hmm_router, prefix="/api")
 app.include_router(risk_router, prefix="/api")
 app.include_router(hot_router, prefix="/api")
+app.include_router(portfolio_router, prefix="/api")
+app.include_router(alerts_router, prefix="/api")
 
 # ── Serve reports directory ──
 reports_dir = os.path.join(os.path.dirname(__file__), "..", "frontend", "reports")

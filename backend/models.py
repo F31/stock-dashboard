@@ -182,3 +182,79 @@ class OperationLog(Base):
     ip_address = Column(String(50), default="")
     ip_location = Column(String(100), default="")
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+
+
+class Portfolio(Base):
+    __tablename__ = "portfolios"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    name = Column(String(100), default="默认组合")
+    base_currency = Column(String(10), default="CNY")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class PortfolioTransaction(Base):
+    __tablename__ = "portfolio_transactions"
+    id = Column(Integer, primary_key=True, index=True)
+    portfolio_id = Column(Integer, index=True, nullable=False)
+    user_id = Column(Integer, index=True, nullable=False)
+    stock_code = Column(String(20), nullable=False, index=True)
+    market = Column(String(10), nullable=False)
+    side = Column(String(10), nullable=False)          # buy | sell
+    quantity = Column(Float, nullable=False)
+    price = Column(Float, nullable=False)
+    fee = Column(Float, default=0.0)
+    trade_date = Column(String(10), nullable=False)    # YYYY-MM-DD
+    note = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class FxRate(Base):
+    __tablename__ = "fx_rates"
+    id = Column(Integer, primary_key=True, index=True)
+    currency = Column(String(10), unique=True, nullable=False, index=True)  # USD / HKD -> CNY
+    rate = Column(Float, nullable=False)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class AlertRule(Base):
+    __tablename__ = "alert_rules"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    name = Column(String(100), nullable=False)
+    stock_code = Column(String(20), nullable=False, index=True)
+    market = Column(String(10), default="A")
+    rule_type = Column(String(40), nullable=False)
+    operator = Column(String(10), default=">")
+    threshold = Column(Float, nullable=True)
+    params_json = Column(Text, default="{}")
+    enabled = Column(Integer, default=1)
+    cooldown_secs = Column(Integer, default=1800)
+    last_state = Column(Integer, default=0)            # 0=idle, 1=condition was true
+    last_triggered_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class AlertEvent(Base):
+    __tablename__ = "alert_events"
+    id = Column(Integer, primary_key=True, index=True)
+    rule_id = Column(Integer, index=True, nullable=False)
+    user_id = Column(Integer, index=True, nullable=False)
+    stock_code = Column(String(20), default="")
+    market = Column(String(10), default="")
+    triggered_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+    trigger_value = Column(Float, nullable=True)
+    message = Column(Text, default="")
+    channel_status = Column(Text, default="")           # JSON per-channel delivery result
+    read_at = Column(DateTime, nullable=True)
+
+
+class NotificationChannel(Base):
+    __tablename__ = "notification_channels"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=True)  # None = global
+    name = Column(String(100), nullable=False)
+    channel_type = Column(String(30), default="wecom")    # wecom
+    config_json = Column(Text, default="{}")              # {"webhook_url": "..."}
+    enabled = Column(Integer, default=1)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)

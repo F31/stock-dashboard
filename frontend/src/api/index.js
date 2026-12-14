@@ -436,3 +436,97 @@ export function fetchBaiduHot(force = false) {
   return api.get('/hot/baidu', { params: force ? { force: true } : {} })
 }
 
+
+// ── Portfolio ──
+
+export function fetchPortfolioOverview() {
+  return api.get('/portfolio/overview')
+}
+
+export function fetchPortfolioTransactions() {
+  return api.get('/portfolio/transactions')
+}
+
+export function addPortfolioTransaction(payload) {
+  return api.post('/portfolio/transactions', payload)
+}
+
+export function updatePortfolioTransaction(id, payload) {
+  return api.put(`/portfolio/transactions/${id}`, payload)
+}
+
+export function deletePortfolioTransaction(id) {
+  return api.delete(`/portfolio/transactions/${id}`)
+}
+
+export function fetchFxRates() {
+  return api.get('/portfolio/fx-rates')
+}
+
+export function updateFxRate(payload) {
+  return api.put('/portfolio/fx-rates', payload)
+}
+
+// ── Alerts ──
+
+export function fetchAlertRules() {
+  return api.get('/alerts/rules')
+}
+
+export function createAlertRule(payload) {
+  return api.post('/alerts/rules', payload)
+}
+
+export function updateAlertRule(id, payload) {
+  return api.put(`/alerts/rules/${id}`, payload)
+}
+
+export function deleteAlertRule(id) {
+  return api.delete(`/alerts/rules/${id}`)
+}
+
+export function fetchAlertEvents(params = {}) {
+  return api.get('/alerts/events', { params })
+}
+
+export function fetchAlertSummary() {
+  return api.get('/alerts/summary')
+}
+
+export function markAlertRead(id) {
+  return api.post(`/alerts/events/${id}/read`)
+}
+
+export function markAllAlertsRead() {
+  return api.post('/alerts/events/read-all')
+}
+
+export function scanAlertsNow() {
+  return api.post('/alerts/scan')
+}
+
+export function fetchNotificationChannels() {
+  return api.get('/alerts/channels')
+}
+
+export function createNotificationChannel(payload) {
+  return api.post('/alerts/channels', payload)
+}
+
+export function updateNotificationChannel(id, payload) {
+  return api.put(`/alerts/channels/${id}`, payload)
+}
+
+export function deleteNotificationChannel(id) {
+  return api.delete(`/alerts/channels/${id}`)
+}
+
+export function testNotificationChannel(id) {
+  return api.post(`/alerts/channels/${id}/test`)
+}
+
+// ── Source health ──
+
+export function fetchSourceHealth() {
+  return api.get('/admin/source-health')
+}

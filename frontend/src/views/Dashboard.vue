@@ -18,6 +18,9 @@
       </div>
 
       <div class="header-r">
+        <button class="btn alert-btn" @click="showAlerts = true" title="提醒中心">
+          🔔<span v-if="alertUnread" class="alert-badge">{{ alertUnread > 99 ? '99+' : alertUnread }}</span>
+        </button>
         <span class="user-badge">{{ username }}</span>
 
         <!-- System Menu (admin only) -->
@@ -32,6 +35,7 @@
             <button class="sys-item" @click="showDataSources = true">📡 采集数据配置</button>
             <button class="sys-item" @click="showWatchedTickers = true">📈 行情监控标的</button>
             <button class="sys-item" @click="showPromptTemplates = true">📝 提示词模板</button>
+            <button class="sys-item" @click="showSourceHealth = true">🩺 数据源健康</button>
             <div class="sys-divider"></div>
             <button class="sys-item" @click="showFrameworkEditor = true">🔬 产业链矩阵</button>
           </div>
@@ -52,7 +56,7 @@
     </transition>
 
     <!-- Main Content -->
-    <main class="main" v-if="visibleWatchlist.length > 0 || watchlist.length > 0">
+    <main class="main" v-if="visibleWatchlist.length > 0 || watchlist.length > 0 || mainTab === 'portfolio'">
 
       <!-- ── Top-level Main Tabs ── -->
       <div class="main-tab-bar">
@@ -67,6 +71,9 @@
         </button>
         <button :class="['main-tab', { active: mainTab === 'risk' }]" @click="mainTab = 'risk'">
           🚨 风险预警
+        </button>
+        <button :class="['main-tab', { active: mainTab === 'portfolio' }]" @click="mainTab = 'portfolio'">
+          💼 投资组合
         </button>
         <button
           class="dark-toggle"
@@ -270,6 +277,11 @@
         <RiskWarningPanel />
       </div>
 
+      <!-- ── Panel: 投资组合 ── -->
+      <div v-if="visitedTabs.portfolio" v-show="mainTab === 'portfolio'" class="macro-panel">
+        <PortfolioPanel />
+      </div>
+
 
     </main>
 
@@ -279,6 +291,7 @@
         <div class="empty-icon">📋</div>
         <p>自选股列表为空</p>
         <p class="empty-sub">点击右上角 <strong>+ 添加</strong> 开始添加股票</p>
+        <button class="empty-portfolio-btn" @click="mainTab = 'portfolio'">查看投资组合</button>
       </div>
     </main>
 
@@ -380,6 +393,20 @@
       @close="showFrameworkEditor = false"
     />
 
+    <!-- Alerts Center -->
+    <AlertsCenter
+      v-if="showAlerts"
+      :is-admin="isAdmin"
+      @close="showAlerts = false"
+      @refresh="loadAlertSummary"
+    />
+
+    <!-- Source Health -->
+    <SourceHealthPanel
+      v-if="showSourceHealth"
+      @close="showSourceHealth = false"
+    />
+
   </div>
 </template>
 
@@ -390,7 +417,7 @@ import { useStockStore } from '../stores/stockStore'
 import { useAuthStore } from '../stores/authStore.js'
 import { isMarketOpen, msUntilNextOpen, initTradeCalendar, jitter } from '../utils/marketTime'
 import { getThemeMode, setThemeMode, applyTheme } from '../utils/theme'
-import { fetchQuanScores, fetchSectorTop5ByChange, fetchSectorTop5, fetchStockPreview, fetchHmmWatchlist, streamPrices } from '../api/index.js'
+import { fetchQuanScores, fetchSectorTop5ByChange, fetchSectorTop5, fetchStockPreview, fetchHmmWatchlist, streamPrices, fetchAlertSummary } from '../api/index.js'
 
 // ── Always on first paint ───────────────────────────────────────────────────
 import StockCard      from '../components/StockCard.vue'
@@ -435,6 +462,9 @@ const DataSourceConfig    = defineAsyncComponent(() => import('../components/Dat
 const WatchedTickerConfig = defineAsyncComponent(() => import('../components/WatchedTickerConfig.vue'))
 const FrameworkEditor     = defineAsyncComponent(() => import('../components/FrameworkEditor.vue'))
 const PromptTemplateConfig = defineAsyncComponent(() => import('../components/PromptTemplateConfig.vue'))
+const PortfolioPanel       = defineAsyncComponent(() => import('../components/PortfolioPanel.vue'))
+const AlertsCenter         = defineAsyncComponent(() => import('../components/AlertsCenter.vue'))
+const SourceHealthPanel    = defineAsyncComponent(() => import('../components/SourceHealthPanel.vue'))
 
 const router = useRouter()
 const store = useStockStore()
@@ -455,10 +485,13 @@ const showDataSources = ref(false)
 const showWatchedTickers   = ref(false)
 const showFrameworkEditor  = ref(false)
 const showPromptTemplates = ref(false)
-const mainTab = ref('market')   // 'market' | 'quan' | 'macro' | 'risk'
+const showAlerts = ref(false)
+const showSourceHealth = ref(false)
+const alertUnread = ref(0)
+const mainTab = ref('market')   // 'market' | 'quan' | 'macro' | 'risk' | 'portfolio'
 // 记录已访问过的 Tab，确保非首页 Tab 在首次点击后才渲染（分次装载），
 // 之后保持挂载（v-show）避免切回时重复拉取数据。
-const visitedTabs = reactive({ market: true, quan: false, macro: false, risk: false })
+const visitedTabs = reactive({ market: true, quan: false, macro: false, risk: false, portfolio: false })
 
 // Quan scores map: stock_code -> { percentile_score, label }
 const quanScoresMap = ref({})
@@ -1087,15 +1120,26 @@ onMounted(async () => {
 
   loadQuanScores()
   loadHmmSignals()
+  loadAlertSummary()
+  _alertTimer = setInterval(loadAlertSummary, 60000)
   startPriceStream()
   document.addEventListener('click', closeSysMenu)
   initTradeCalendar()
 })
 
+let _alertTimer = null
+async function loadAlertSummary() {
+  try {
+    const res = await fetchAlertSummary()
+    alertUnread.value = res.data?.unread || 0
+  } catch {}
+}
+
 onUnmounted(() => {
   window.removeEventListener('resize', handleResize)
   window.removeEventListener('auth:logout', stopAllAutoRefresh)
   stopAllAutoRefresh()
+  if (_alertTimer) clearInterval(_alertTimer)
   document.removeEventListener('click', closeSysMenu)
 })
 
@@ -1218,6 +1262,39 @@ onUnmounted(() => { if (_themeTimer) clearInterval(_themeTimer) })
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+.empty-portfolio-btn {
+  margin-top: 10px;
+  border: 1px solid #2563eb;
+  background: #fff;
+  color: #2563eb;
+  border-radius: 6px;
+  padding: 7px 14px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.empty-portfolio-btn:hover { background: #eff6ff; }
+
+.alert-btn {
+  position: relative;
+  padding: 6px 10px;
+  background: transparent;
+  color: #fff;
+  border: 1px solid rgba(255,255,255,0.25);
+}
+.alert-btn:hover { background: rgba(255,255,255,0.12); }
+.alert-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  background: #dc2626;
+  color: #fff;
+  border-radius: 10px;
+  font-size: 10px;
+  line-height: 1;
+  padding: 3px 5px;
+  font-weight: 700;
 }
 
 .btn-logout {

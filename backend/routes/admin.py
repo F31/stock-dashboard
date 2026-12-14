@@ -276,3 +276,10 @@ def metrics_overview(current_user: User = Depends(require_admin)):
         "requests": req_metrics.snapshot(),
         "upstream": http_client.stats_snapshot(),
     }
+
+
+@router.get("/source-health")
+def source_health(current_user: User = Depends(require_admin)):
+    """数据源健康：上游主机熔断/延迟 + 关键数据表新鲜度。"""
+    from services.source_health import collect_source_health
+    return collect_source_health()

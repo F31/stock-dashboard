@@ -307,3 +307,118 @@ class PremarketReportResponse(BaseModel):
     created_at: Optional[str] = ""
     class Config:
         from_attributes = True
+
+
+# ── Portfolio ──
+
+class PortfolioTransactionCreate(BaseModel):
+    stock_code: str
+    market: str = "A"
+    side: str  # buy | sell
+    quantity: float
+    price: float
+    fee: float = 0.0
+    trade_date: str  # YYYY-MM-DD
+    note: str = ""
+
+
+class PortfolioTransactionUpdate(BaseModel):
+    quantity: Optional[float] = None
+    price: Optional[float] = None
+    fee: Optional[float] = None
+    trade_date: Optional[str] = None
+    note: Optional[str] = None
+
+
+class PortfolioTransactionResponse(BaseModel):
+    id: int
+    stock_code: str
+    market: str
+    side: str
+    quantity: float
+    price: float
+    fee: float
+    trade_date: str
+    note: str
+    created_at: Optional[str] = ""
+    class Config:
+        from_attributes = True
+
+
+class FxRateUpdate(BaseModel):
+    currency: str
+    rate: float
+
+
+# ── Alerts ──
+
+class AlertRuleCreate(BaseModel):
+    name: str
+    stock_code: str
+    market: str = "A"
+    rule_type: str
+    operator: str = ">"
+    threshold: Optional[float] = None
+    params: dict = {}
+    enabled: bool = True
+    cooldown_secs: int = 1800
+
+
+class AlertRuleUpdate(BaseModel):
+    name: Optional[str] = None
+    rule_type: Optional[str] = None
+    operator: Optional[str] = None
+    threshold: Optional[float] = None
+    params: Optional[dict] = None
+    enabled: Optional[bool] = None
+    cooldown_secs: Optional[int] = None
+
+
+class AlertRuleResponse(BaseModel):
+    id: int
+    name: str
+    stock_code: str
+    market: str
+    rule_type: str
+    operator: str
+    threshold: Optional[float] = None
+    params: dict = {}
+    enabled: bool
+    cooldown_secs: int
+    last_triggered_at: Optional[str] = None
+    created_at: Optional[str] = ""
+
+
+class AlertEventResponse(BaseModel):
+    id: int
+    rule_id: int
+    rule_name: str = ""
+    stock_code: str
+    market: str
+    triggered_at: Optional[str] = ""
+    trigger_value: Optional[float] = None
+    message: str
+    read: bool = False
+    channel_status: str = ""
+
+
+class NotificationChannelCreate(BaseModel):
+    name: str
+    channel_type: str = "wecom"
+    webhook_url: str
+    enabled: bool = True
+
+
+class NotificationChannelUpdate(BaseModel):
+    name: Optional[str] = None
+    webhook_url: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+class NotificationChannelResponse(BaseModel):
+    id: int
+    name: str
+    channel_type: str
+    webhook_url_masked: str
+    enabled: bool
+    created_at: Optional[str] = ""

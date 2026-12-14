@@ -72,31 +72,42 @@ _host_locks: Dict[str, asyncio.Lock] = {}
 _last_req: Dict[str, float] = {}
 _cb_fails: Dict[str, int] = {}
 _cb_open_until: Dict[str, float] = {}
-_host_stats: Dict[str, Dict[str, int]] = {}   # host -> {"ok": n, "fail": n}
+_host_stats: Dict[str, Dict[str, float]] = {}   # host -> counts / timestamps / latency
 
 
-def _record_ok(host: str) -> None:
-    s = _host_stats.setdefault(host, {"ok": 0, "fail": 0})
-    s["ok"] += 1
+def _record_ok(host: str, ms: Optional[float] = None) -> None:
+    s = _host_stats.setdefault(host, {"ok": 0, "fail": 0, "latency_n": 0, "latency_ms": 0.0})
+    s["ok"] = int(s.get("ok", 0)) + 1
+    s["last_ok_at"] = time.time()
+    if ms is not None:
+        s["latency_n"] = int(s.get("latency_n", 0)) + 1
+        s["latency_ms"] = float(s.get("latency_ms", 0.0)) + ms
 
 
 def _record_err(host: str) -> None:
-    s = _host_stats.setdefault(host, {"ok": 0, "fail": 0})
-    s["fail"] += 1
+    s = _host_stats.setdefault(host, {"ok": 0, "fail": 0, "latency_n": 0, "latency_ms": 0.0})
+    s["fail"] = int(s.get("fail", 0)) + 1
+    s["last_fail_at"] = time.time()
 
 
 def stats_snapshot() -> dict:
-    """每个上游主机的成功/失败计数与熔断状态（进程内，供管理端点展示）。"""
+    """每个上游主机的成功/失败计数、最近时间和熔断状态（进程内，供管理端点展示）。"""
     now = time.monotonic()
     hosts = set(_host_stats) | set(_cb_fails) | set(_cb_open_until)
-    return {
-        h: {
-            "ok": _host_stats.get(h, {}).get("ok", 0),
-            "fail": _host_stats.get(h, {}).get("fail", 0),
+    out = {}
+    for h in sorted(hosts):
+        st = _host_stats.get(h, {})
+        n = int(st.get("latency_n", 0) or 0)
+        out[h] = {
+            "ok": int(st.get("ok", 0) or 0),
+            "fail": int(st.get("fail", 0) or 0),
+            "avg_ms": round(float(st.get("latency_ms", 0.0) or 0.0) / n, 1) if n else None,
+            "last_ok_at": st.get("last_ok_at"),
+            "last_fail_at": st.get("last_fail_at"),
             "circuit_open": _cb_open_until.get(h, 0.0) > now,
+            "circuit_remaining_s": round(max(0.0, _cb_open_until.get(h, 0.0) - now), 1),
         }
-        for h in sorted(hosts)
-    }
+    return out
 
 
 async def get_client(direct: bool = False) -> httpx.AsyncClient:
@@ -189,13 +200,14 @@ async def get(url: str, *, params=None, headers=None, timeout: Optional[float] =
 
     for attempt in range(attempts + 1):
         try:
+            t0 = time.time()
             async with _sem(host):
                 await _throttle(host)
                 resp = await client.get(url, params=params, headers=headers,
                                         timeout=timeout or DEFAULT_TIMEOUT)
             resp.raise_for_status()
             _record_success(host)
-            _record_ok(host)
+            _record_ok(host, (time.time() - t0) * 1000)
             return resp
         except Exception as e:  # noqa: BLE001 — transient network/HTTP errors
             last_exc = e
@@ -226,6 +238,7 @@ def _reset_state() -> None:
     _last_req.clear()
     _cb_fails.clear()
     _cb_open_until.clear()
+    _host_stats.clear()
 
 
 async def aclose() -> None:
